@@ -24,6 +24,29 @@ LC_BUNDLE = os.environ.get("LIVECONTAINER_BUNDLE", "com.kdt.livecontainer")
 MOUNT = "/mnt/live"
 
 
+def resolve_livecontainer_bundle(requested):
+    if requested != "com.kdt.livecontainer":
+        return requested
+    try:
+        output = subprocess.check_output(["ifuse", "--list-apps"], text=True, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        return requested
+    candidates = []
+    for line in output.splitlines():
+        bundle = line.split(",", 1)[0].strip().strip('"')
+        if bundle.startswith("com.kdt.livecontainer"):
+            candidates.append(bundle)
+    if "com.kdt.livecontainer" in candidates:
+        return "com.kdt.livecontainer"
+    if len(candidates) == 1:
+        print(f"Using LiveContainer bundle {candidates[0]}", flush=True)
+        return candidates[0]
+    if candidates:
+        print(f"Multiple LiveContainer bundles {candidates}; using {candidates[0]}", flush=True)
+        return candidates[0]
+    return requested
+
+
 def run(cmd, **kw):
     print("+", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True, **kw)
@@ -33,7 +56,7 @@ def mount_livecontainer(bundle):
     os.makedirs(MOUNT, exist_ok=True)
     if os.path.ismount(MOUNT):
         unmount_livecontainer()
-    run(["ifuse", "--documents", bundle, MOUNT])
+    run(["ifuse", "--documents", bundle, MOUNT, "-o", "big_writes,max_write=1048576,max_read=1048576"])
 
 
 def unmount_livecontainer():
@@ -103,8 +126,10 @@ def load_plist(path):
 
 
 def save_plist(path, data):
-    with open(path, "wb") as f:
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
         plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
+    os.replace(tmp, path)
 
 
 def find_app(extracted):
@@ -196,7 +221,7 @@ def install(ipa, game, env_file, env_kvs):
             app_info = {
                 "LCDataUUID": data_uuid,
                 "LCContainers": [{"name": data_uuid, "folderName": data_uuid}],
-                "installationDate": datetime.datetime.now(datetime.timezone.utc),
+                "installationDate": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
                 "isJITNeeded": False,
                 "spoofSDKVersion": 0,
             }
@@ -247,6 +272,7 @@ def main():
         parser.error("ipa is required unless --data-only is used")
     if args.data_only and not args.bundle_id:
         parser.error("--data-only requires --bundle-id")
+    args.livecontainer_bundle = resolve_livecontainer_bundle(args.livecontainer_bundle)
     mount_livecontainer(args.livecontainer_bundle)
     try:
         if args.data_only:
