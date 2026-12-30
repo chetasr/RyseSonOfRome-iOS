@@ -1,0 +1,276 @@
+diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
+index f5a36e7..6c1f4f8 100644
+--- a/src/winemetal/unix/cache.c
++++ b/src/winemetal/unix/cache.c
+@@ -1,4 +1,5 @@
+ #import <Foundation/Foundation.h>
++#include <TargetConditionals.h>
+ #include "sqlite3.h"
+ #define WINEMETAL_API
+ #include "../winemetal_thunks.h"
+@@ -21,6 +22,23 @@
+ 
+ static inline NSString *
+ resolve_cache_dir(NSString *path, bool path_is_file) {
++#if TARGET_OS_IOS
++  if (!path.length)
++    return nil;
++  if (![path hasPrefix:@"/"]) {
++    NSString *base = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
++    if (!base)
++      return nil;
++    path = [base stringByAppendingPathComponent:path];
++  }
++  NSString *directory = path_is_file ? [path stringByDeletingLastPathComponent] : path;
++  if (![[NSFileManager defaultManager] createDirectoryAtPath:directory
++                                         withIntermediateDirectories:YES
++                                                          attributes:nil
++                                                               error:nil])
++    return nil;
++  return path;
++#else
+   if (![path hasPrefix:@"/"]) {
+     char buf[PATH_MAX];
+     size_t len = confstr(_CS_DARWIN_USER_CACHE_DIR, buf, sizeof(buf));
+@@ -37,6 +55,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
+                                              attributes:nil
+                                                   error:nil];
+   return path;
++#endif
+ }
+ 
+ @implementation CacheReader
+@@ -231,6 +250,13 @@ _WMTSetMetalShaderCachePath(void *obj) {
+   struct unixcall_setmetalcachepath *params = obj;
+   NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
+   NSString *resolved_path = resolve_cache_dir(path, false);
++#if TARGET_OS_IOS
++  if (!resolved_path) {
++    params->ret_success = 0;
++    [path release];
++    return 0;
++  }
++#endif
+   MTLSetShaderCachePath(resolved_path);
+   params->ret_success = [MTLGetShaderCachePath() isEqualToString:resolved_path];
+   [path release];
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 2776e47..d77f64d 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1,14 +1,42 @@
+ #include <stdatomic.h>
+ #include <dlfcn.h>
++#include <TargetConditionals.h>
++#if TARGET_OS_IOS
++#import <UIKit/UIKit.h>
++typedef uint32_t CGDirectDisplayID;
++#define kCGNullDirectDisplay ((CGDirectDisplayID)0)
++static inline CGDirectDisplayID CGMainDisplayID(void) { return 1; }
++static inline kern_return_t CGGetOnlineDisplayList(uint32_t max, CGDirectDisplayID *ids, uint32_t *count) {
++  (void)max;
++  (void)ids;
++  if (count)
++    *count = 0;
++  return 0;
++}
++static inline CGDirectDisplayID CGDisplayMirrorsDisplay(CGDirectDisplayID id) {
++  (void)id;
++  return kCGNullDirectDisplay;
++}
++#else
+ #import <Cocoa/Cocoa.h>
++#endif
+ #import <ColorSync/ColorSync.h>
+ #import <CoreFoundation/CFRunLoop.h>
+ #import <Metal/Metal.h>
+ #import <MetalFX/MetalFX.h>
+ #import <QuartzCore/QuartzCore.h>
++#include <objc/runtime.h>
++#include <objc/message.h>
++#if !TARGET_OS_IOS
+ #include "objc/objc-runtime.h"
+-#include <bootstrap.h>
++#endif
+ #include <mach/mach_port.h>
++#if TARGET_OS_IOS
++typedef char name_t[128];
++extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *service_name, mach_port_t *sp);
++#else
++#include <bootstrap.h>
++#endif
+ #define WINEMETAL_API
+ #include "../winemetal_thunks.h"
+ #include "../airconv_thunks.h"
+@@ -1296,7 +1324,11 @@ _MTLTexture_replaceRegion(void *obj) {
+ static NTSTATUS
+ _MTLBuffer_didModifyRange(void *obj) {
+   struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
++#if TARGET_OS_IOS
++  (void)params;
++#else
+   [(id<MTLBuffer>)params->handle didModifyRange:NSMakeRange(params->arg, params->ret)];
++#endif
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -1630,7 +1662,9 @@ _MetalLayer_setProps(void *obj) {
+     layer.opaque = props->opaque;
+     layer.framebufferOnly = props->framebuffer_only;
+     layer.contentsScale = props->contents_scale;
++#if !TARGET_OS_IOS
+     layer.displaySyncEnabled = props->display_sync_enabled;
++#endif
+     layer.drawableSize = CGSizeMake(props->drawable_width, props->drawable_height);
+     layer.pixelFormat = to_metal_pixel_format(props->pixel_format);
+   });
+@@ -1646,7 +1680,9 @@ _MetalLayer_getProps(void *obj) {
+   props->opaque = layer.opaque;
+   props->framebuffer_only = layer.framebufferOnly;
+   props->contents_scale = layer.contentsScale;
++#if !TARGET_OS_IOS
+   props->display_sync_enabled = layer.displaySyncEnabled;
++#endif
+   props->drawable_height = layer.drawableSize.height;
+   props->drawable_width = layer.drawableSize.width;
+   props->pixel_format = layer.pixelFormat;
+@@ -1852,12 +1888,18 @@ _MTLCommandEncoder_setLabel(void *args) {
+   return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS
+-_MTLDevice_setShouldMaximizeConcurrentCompilation(void *args) {
+-  struct unixcall_generic_obj_uint64_noret *params = args;
+-  [(id<MTLDevice>)params->handle setShouldMaximizeConcurrentCompilation:(BOOL)params->arg];
+-  return STATUS_SUCCESS;
+-}
++ static NTSTATUS
++ _MTLDevice_setShouldMaximizeConcurrentCompilation(void *args) {
++   struct unixcall_generic_obj_uint64_noret *params = args;
++#if TARGET_OS_IOS
++   SEL selector = NSSelectorFromString(@"setShouldMaximizeConcurrentCompilation:");
++   if ([(id)params->handle respondsToSelector:selector])
++     ((void (*)(id, SEL, BOOL))objc_msgSend)((id)params->handle, selector, (BOOL)params->arg);
++#else
++   [(id<MTLDevice>)params->handle setShouldMaximizeConcurrentCompilation:(BOOL)params->arg];
++#endif
++   return STATUS_SUCCESS;
++ }
+ 
+ static NTSTATUS
+ thunk_SM50GetArgumentsInfo(void *args) {
+@@ -2363,6 +2405,7 @@ GetDisplayColorGamut(ColorSyncProfileRef profile, struct WMTDisplayDescription *
+          );
+ }
+ 
++#if !TARGET_OS_IOS
+ NSScreen *
+ GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
+   for (NSScreen *screen in [NSScreen screens]) {
+@@ -2373,12 +2416,27 @@ GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
+   }
+   return nil;
+ }
++#endif
+ 
+ static NTSTATUS
+ _WMTGetDisplayDescription(void *obj) {
+   struct unixcall_generic_obj_ptr_noret *params = obj;
+-  CGDirectDisplayID display_id = params->handle;
+   struct WMTDisplayDescription *desc_out = params->arg.ptr;
++#if TARGET_OS_IOS
++  (void)params;
++  desc_out->red_primaries[0] = 0.64f;
++  desc_out->red_primaries[1] = 0.33f;
++  desc_out->green_primaries[0] = 0.30f;
++  desc_out->green_primaries[1] = 0.60f;
++  desc_out->blue_primaries[0] = 0.15f;
++  desc_out->blue_primaries[1] = 0.06f;
++  desc_out->white_points[0] = 0.3127f;
++  desc_out->white_points[1] = 0.3290f;
++  desc_out->maximum_edr_color_component_value = 1.0;
++  desc_out->maximum_reference_edr_color_component_value = 0.0;
++  desc_out->maximum_potential_edr_color_component_value = 1.0;
++#else
++  CGDirectDisplayID display_id = params->handle;
+   ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
+   ColorSyncProfileRef fallback = NULL;
+   if (!profile || !GetDisplayColorGamut(profile, desc_out)) {
+@@ -2404,6 +2462,7 @@ _WMTGetDisplayDescription(void *obj) {
+     CFRelease(profile);
+   if (fallback)
+     CFRelease(fallback);
++#endif
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -2423,6 +2482,7 @@ _MetalLayer_getEDRValue(void *obj) {
+   value->maximum_edr_color_component_value = 1.0;
+   value->maximum_potential_edr_color_component_value = 1.0;
+ 
++#if !TARGET_OS_IOS
+   if (![layer.delegate isKindOfClass:NSView.class])
+     return STATUS_SUCCESS;
+ 
+@@ -2438,6 +2498,7 @@ _MetalLayer_getEDRValue(void *obj) {
+   value->maximum_edr_color_component_value =
+       layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
+   value->maximum_potential_edr_color_component_value = screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
++#endif
+ 
+   return STATUS_SUCCESS;
+ }
+@@ -2499,6 +2560,11 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
+ 
+   @autoreleasepool {
+   params->version = 0;
++#if TARGET_OS_IOS
++  (void)layer;
++  (void)hdr_metadata_out;
++  return STATUS_SUCCESS;
++#else
+   if (![layer.delegate isKindOfClass:NSView.class])
+     return STATUS_SUCCESS;
+ 
+@@ -2520,6 +2586,7 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
+       layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
+   params->edr_value.maximum_potential_edr_color_component_value =
+       screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
++#endif
+   }
+ 
+   return STATUS_SUCCESS;
+@@ -2656,8 +2723,10 @@ static NTSTATUS
+ _MTLBuffer_updateContents(void *obj) {
+   struct unixcall_mtlbuffer_updatecontents *params = obj;
+   memcpy((void *)((char *)[(id<MTLBuffer>)params->buffer contents] + params->offset), params->data.ptr, params->length);
++#if !TARGET_OS_IOS
+   if ([(id<MTLBuffer>)params->buffer storageMode] == MTLStorageModeManaged)
+     [(id<MTLBuffer>)params->buffer didModifyRange:NSMakeRange(params->offset, params->length)];
++#endif
+   return STATUS_SUCCESS;
+ }
+ 
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 97fffc7..32e1fe8 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -118,9 +118,15 @@ enum WMTResourceOptions : uint64_t {
+   WMTResourceHazardTrackingModeDefault = 0,
+   WMTResourceHazardTrackingModeUntracked = 256,
+   WMTResourceHazardTrackingModeTracked = 512,
+-  WMTResourceOptionCPUCacheModeDefault = 0,
+-  WMTResourceOptionCPUCacheModeWriteCombined = 1,
+-};
++   WMTResourceOptionCPUCacheModeDefault = 0,
++   WMTResourceOptionCPUCacheModeWriteCombined = 1,
++ };
++
++#ifdef DXMT_IOS
++/* iOS Metal has unified memory and no Managed storage mode; Shared gives the
++ * same CPU+GPU read/write semantics without didModifyRange:. */
++#define WMTResourceStorageModeManaged WMTResourceStorageModeShared
++#endif
+ 
+ struct WMTMemoryPointer {
+   void *ptr;
