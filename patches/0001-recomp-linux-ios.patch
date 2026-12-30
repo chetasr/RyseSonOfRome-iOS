@@ -1,253 +1,5 @@
-diff --git a/dxmt/dxmt.mk b/dxmt/dxmt.mk
-index d6d66e5..ccfc2e6 100644
---- a/dxmt/dxmt.mk
-+++ b/dxmt/dxmt.mk
-@@ -9,7 +9,7 @@
- #
- # DXMT is under the LGPL 2.1 (as FFmpeg is): an app carries its libraries as separate files with their licence,
- # and the source they were built from is the submodule's commit with the patch here.
--DXMT_DIR   = $(FW)/third_party/dxmt
-+DXMT_DIR   ?= $(FW)/third_party/dxmt
- DXMT_BUILD = $(BUILD)/dxmt-build
- DXMT_STAGE = $(BUILD)/dxmt
- # DXMT's shader converter is built on LLVM 15's bitcode writer and no other version's. Homebrew's llvm@15 isn't kept
-@@ -23,6 +23,34 @@ DXMT_LLVM = $$(cd $(DXMT_LLVM_DIR) && pwd -P)/install
- # Like the runtime and KosmicKrisp, the libraries target the app's minimum macOS. Meson keeps these from the first
- # setup: remove $(DXMT_BUILD) after changing MACOS_MIN.
- DXMT_MIN = -mmacosx-version-min=$(MACOS_MIN)
-+ifeq ($(PLATFORM_IS_IOS),1)
-+DXMT_IOS_BUILD ?= $(BUILD)/dxmt-ios-build
-+DXMT_IOS_LLVM ?= $(CURDIR)/third_party/llvm-ios-install
-+DXMT_IOS_HEADERS ?= $(CURDIR)/dxmt-generated-ios
-+DXMT_IOS_BUILD_SCRIPT ?= $(DXMT_DIR)/build-ios.sh
-+DXMT_LLVM_LICENSE ?= $(CURDIR)/third_party/llvm-project/llvm/LICENSE.TXT
-+DXMT_ARCHIVE = $(DXMT_STAGE)/libdxmt_ios.a
-+DXMT_LLVM_LIBS = $(shell grep '^/' $(DXMT_STAGE)/link.txt 2>/dev/null)
-+ifeq ($(D3D11_BACKEND),dxmt)
-+DXMT_LINK_FLAGS = -Wl,-force_load,$(DXMT_ARCHIVE) $(DXMT_LLVM_LIBS) -framework MetalFX -lsqlite3 -lobjc -lc++
-+else
-+DXMT_LINK_FLAGS =
-+endif
-+dxmt: $(DXMT_ARCHIVE)
-+$(DXMT_ARCHIVE): $(DXMT_IOS_BUILD_SCRIPT)
-+	@test -f $(DXMT_DIR)/src/winemetal/unix/winemetal_unix.c || { echo "missing DXMT source at $(DXMT_DIR)" >&2; exit 1; }
-+	@mkdir -p $(DXMT_STAGE)
-+	DXMT_SRC="$(DXMT_DIR)" DXMT_IOS_BUILD="$(DXMT_IOS_BUILD)" LLVM_IOS_INSTALL="$(DXMT_IOS_LLVM)" DXMT_IOS_HEADERS="$(DXMT_IOS_HEADERS)" "$(DXMT_IOS_BUILD_SCRIPT)"
-+	cp "$(DXMT_IOS_BUILD)/libdxmt_ios.a" "$(DXMT_ARCHIVE)"
-+	cp "$(DXMT_IOS_BUILD)/link.txt" "$(DXMT_STAGE)/link.txt"
-+	printf 'dxmt %s\n' "$$(git -c safe.directory='$(DXMT_DIR)' -C '$(DXMT_DIR)' rev-parse HEAD 2>/dev/null || echo unknown)" > "$(DXMT_STAGE)/VERSION"
-+	cp "$(DXMT_DIR)/LICENSE" "$(DXMT_STAGE)/LICENSE-dxmt"
-+	cat "$(FW)/dxmt/patches/"*.patch > "$(DXMT_STAGE)/PATCHES" 2>/dev/null || true
-+	cp "$(DXMT_LLVM_LICENSE)" "$(DXMT_STAGE)/LICENSE-llvm.txt" 2>/dev/null || true
-+	printf 'libdxmt_ios.a: DXMT (https://github.com/3Shain/dxmt), LGPL 2.1, see LICENSE-dxmt; built from the commit in VERSION with the patches in PATCHES.\nIt contains parts of LLVM (https://llvm.org), Apache-2.0 with LLVM exceptions, see LICENSE-llvm.txt.\n' > "$(DXMT_STAGE)/THIRD_PARTY.txt"
-+$(DXMT_STAGE)/VERSION: $(DXMT_ARCHIVE)
-+	@test -f $@
-+else
- dxmt:
- 	@test -f $(DXMT_DIR)/meson.build || git -C $(FW) submodule update --init third_party/dxmt
- 	@test -f $(DXMT_DIR)/include/native/directx/d3d11.h || \
-@@ -56,3 +84,4 @@ dxmt:
- 	printf 'd3d11.dylib, dxgi.dylib, d3d10core.dylib, winemetal.dylib: DXMT (https://github.com/3Shain/dxmt), LGPL 2.1, see LICENSE-dxmt; built from the commit in VERSION with the patches in PATCHES.\nThey contain parts of LLVM (https://llvm.org), Apache-2.0 license with LLVM exceptions, see LICENSE-llvm.txt.\n' > $(DXMT_STAGE)/THIRD_PARTY.txt
- 	@cat $(DXMT_STAGE)/VERSION
- .PHONY: dxmt
-+endif
-diff --git a/host/ios/touch_controls.m b/host/ios/touch_controls.m
-index a2ce6ac..29080e0 100644
---- a/host/ios/touch_controls.m
-+++ b/host/ios/touch_controls.m
-@@ -7,7 +7,12 @@
- #import <GameController/GameController.h>
- #import <Metal/Metal.h>
- #import <QuartzCore/CAMetalLayer.h>
-+#if __has_include(<TouchController/TouchController.h>)
- #import <TouchController/TouchController.h>
-+#define HAVE_TOUCH_CONTROLLER 1
-+#else
-+#define HAVE_TOUCH_CONTROLLER 0
-+#endif
- #import <UIKit/UIKit.h>
- #include <stdlib.h>
- #include "host/ios/app.h"
-@@ -24,6 +29,7 @@ static BOOL touch_controls_wanted(void) {
- 
- // ---------------- TouchController (iOS 26 and later) ----------------
- 
-+#if HAVE_TOUCH_CONTROLLER
- // A see-through layer over the game's windows that TouchController draws its controls into. A touch on a control is
- // the controls'; any other touch passes through to the game's window below.
- API_AVAILABLE(ios(26.0))
-@@ -165,6 +171,7 @@ API_AVAILABLE(ios(26.0))
- }
- 
- @end
-+#endif
- 
- // ---------------- showing them ----------------
- 
-@@ -174,10 +181,12 @@ static BOOL controls_shown;
- 
- // The controller the on-screen controls appear as.
- static GCController *on_screen_controller(void) {
-+#if HAVE_TOUCH_CONTROLLER
-     if (@available(iOS 26.0, *)) {
-         if (controls_view)
-             return ((HostTouchControlsView *)controls_view).controller.controller;
-     }
-+#endif
-     return virtual_controller.controller;
- }
- 
-@@ -193,6 +202,7 @@ static void show_controls(BOOL show) {
-     if (show == controls_shown)
-         return;
-     controls_shown = show;
-+#if HAVE_TOUCH_CONTROLLER
-     if (@available(iOS 26.0, *)) {
-         if (controls_view) {
-             HostTouchControlsView *view = (HostTouchControlsView *)controls_view;
-@@ -204,6 +214,7 @@ static void show_controls(BOOL show) {
-             return;
-         }
-     }
-+#endif
-     if (show)
-         [virtual_controller connectWithReplyHandler:nil];
-     else
-@@ -226,6 +237,7 @@ static GCVirtualController *make_virtual_controller(void) {
- void host_ios_touch_controls_start(void) {
-     if (!touch_controls_wanted())
-         return;
-+#if HAVE_TOUCH_CONTROLLER
-     if (@available(iOS 26.0, *)) {
-         if (TCTouchController.isSupported) {
-             UIView *root = host_ios_root_controller().view;
-@@ -235,6 +247,7 @@ void host_ios_touch_controls_start(void) {
-             [root addSubview:controls_view];
-         }
-     }
-+#endif
-     if (!controls_view)
-         virtual_controller = make_virtual_controller();
-     NSNotificationCenter *notifications = NSNotificationCenter.defaultCenter;
-diff --git a/host/platform.mk b/host/platform.mk
-index 35a83ac..f8f8913 100644
---- a/host/platform.mk
-+++ b/host/platform.mk
-@@ -10,11 +10,21 @@ IOS_MIN  ?= 18.0
- ifeq ($(PLATFORM),macos)
- TARGET_FLAGS = $(ARCH) -mmacosx-version-min=$(MACOS_MIN)
- else ifeq ($(PLATFORM),ios)
--IOS_SDK := $(shell xcrun --sdk iphoneos --show-sdk-path)
-+IOS_SDK ?= $(shell if command -v xcrun >/dev/null 2>&1; then xcrun --sdk iphoneos --show-sdk-path 2>/dev/null; else ls -d "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS*.sdk 2>/dev/null | sort | tail -1; fi)
-+IOS_LD64 ?= $(shell for p in "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/toolset/bin/orig/ld64.lld "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/toolset/bin/ld64.lld; do [ -x "$$p" ] && { echo "$$p"; break; }; done)
-+ifeq ($(strip $(IOS_SDK)),)
-+$(error PLATFORM=ios needs an iPhoneOS SDK (set IOS_SDK, or install xtool's Darwin SDK))
-+endif
- TARGET_FLAGS = -target arm64-apple-ios$(IOS_MIN) -isysroot $(IOS_SDK) -DHOST_IOS
-+IOS_LINK_FLAGS = $(if $(IOS_LD64),--ld-path=$(IOS_LD64) -mlinker-version=950)
- else ifeq ($(PLATFORM),ios-simulator)
--IOS_SDK := $(shell xcrun --sdk iphonesimulator --show-sdk-path)
-+IOS_SDK ?= $(shell if command -v xcrun >/dev/null 2>&1; then xcrun --sdk iphonesimulator --show-sdk-path 2>/dev/null; else ls -d "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator*.sdk 2>/dev/null | sort | tail -1; fi)
-+IOS_LD64 ?= $(shell for p in "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/toolset/bin/orig/ld64.lld "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/toolset/bin/ld64.lld; do [ -x "$$p" ] && { echo "$$p"; break; }; done)
-+ifeq ($(strip $(IOS_SDK)),)
-+$(error PLATFORM=ios-simulator needs an iPhoneSimulator SDK (set IOS_SDK, or install xtool's Darwin SDK))
-+endif
- TARGET_FLAGS = -target arm64-apple-ios$(IOS_MIN)-simulator -isysroot $(IOS_SDK) -DHOST_IOS
-+IOS_LINK_FLAGS = $(if $(IOS_LD64),--ld-path=$(IOS_LD64) -mlinker-version=950)
- else
- $(error PLATFORM is "$(PLATFORM)": it can be macos, ios or ios-simulator)
- endif
-diff --git a/tools/make_ios_app.py b/tools/make_ios_app.py
-index dcbeac1..c2fb979 100644
---- a/tools/make_ios_app.py
-+++ b/tools/make_ios_app.py
-@@ -135,6 +135,10 @@ def entitlements_from_profile(profile, work):
- 
- 
- def sign(path, identity, entitlements=None):
-+    # Linux cross-builds package unsigned apps for LiveContainer; macOS keeps
-+    # the upstream ad-hoc/device signing behavior.
-+    if shutil.which("codesign") is None:
-+        return
-     command = ["codesign", "--force", "--sign", identity or "-"]
-     if entitlements:
-         command += ["--entitlements", entitlements]
-@@ -160,6 +164,7 @@ def main():
-     parser.add_argument("--sign")
-     parser.add_argument("--profile")
-     parser.add_argument("--entitlements")
-+    parser.add_argument("--icon-dir", help="pre-generated iOS AppIcon PNGs (Linux packaging without actool)")
-     options = parser.parse_args()
- 
-     app = options.app.rstrip("/")
-@@ -186,6 +191,21 @@ def main():
-         if options.icon or options.icon_from_exe:
-             info.update(add_icon(app, options.icon, options.icon_from_exe, options.platform, options.min_ios))
-         plistlib.dump(info, f, fmt=plistlib.FMT_BINARY)
-+    if options.icon_dir:
-+        icon_dir = os.path.abspath(options.icon_dir)
-+        if not os.path.isdir(icon_dir):
-+            raise SystemExit(f"icon directory not found: {icon_dir}")
-+        icon_names = []
-+        for icon in sorted(os.listdir(icon_dir)):
-+            if icon.endswith(".png"):
-+                shutil.copy2(os.path.join(icon_dir, icon), os.path.join(app, icon))
-+                icon_names.append(os.path.splitext(icon)[0])
-+        if icon_names:
-+            info = plistlib.load(open(os.path.join(app, "Info.plist"), "rb"))
-+            info["CFBundleIcons"] = {"CFBundlePrimaryIcon": {"CFBundleIconFiles": icon_names,
-+                                                              "CFBundleIconName": "AppIcon"}}
-+            with open(os.path.join(app, "Info.plist"), "wb") as f:
-+                plistlib.dump(info, f, fmt=plistlib.FMT_BINARY)
-     if options.profile:
-         shutil.copy2(options.profile, os.path.join(app, "embedded.mobileprovision"))
- 
-@@ -200,8 +220,11 @@ def main():
- 
-     print("built", app)
-     if options.platform == "ios" and not options.sign:
--        print("note: signed ad hoc, which no device accepts: pass IOS_SIGN and IOS_PROFILE to make (docs/ios.md), "
--              "or sign the app with your own tools")
-+        if shutil.which("codesign"):
-+            print("note: signed ad hoc, which no device accepts: pass IOS_SIGN and IOS_PROFILE to make (docs/ios.md), "
-+                  "or sign the app with your own tools")
-+        else:
-+            print("note: unsigned iOS bundle (no codesign on this host); install through LiveContainer on device")
- 
- 
- if __name__ == "__main__":
-diff --git a/win64/runtime/optional/d3d11_dxmt.c b/win64/runtime/optional/d3d11_dxmt.c
-index e2f46de..d500d31 100644
---- a/win64/runtime/optional/d3d11_dxmt.c
-+++ b/win64/runtime/optional/d3d11_dxmt.c
-@@ -332,6 +332,17 @@ static void *open_library(const char *folder, const char *name) {
-     return library;
- }
- 
-+#ifdef HOST_IOS
-+static void open_libraries(void) {
-+    host_create_device = D3D11CreateDevice;
-+    host_create_device_and_swap_chain = D3D11CreateDeviceAndSwapChain;
-+    host_create_factory = CreateDXGIFactory;
-+    host_create_factory1 = CreateDXGIFactory1;
-+    host_create_factory2 = CreateDXGIFactory2;
-+    rt_unknown_call = call_known_function;
-+    rt_log("[d3d11] Direct3D 11 on DXMT, statically linked\n");
-+}
-+#else
- static void open_libraries(void) {
-     char folder[PATH_MAX];
-     if (!find_dxmt_folder(folder, sizeof folder)) {
-@@ -352,6 +363,7 @@ static void open_libraries(void) {
-     rt_unknown_call = call_known_function;
-     rt_log("[d3d11] Direct3D 11 on DXMT, from %s\n", folder);
- }
-+#endif
- 
- // ---------------- the game's window ----------------
- // A swap chain presents to a window. DXMT was written for Wine, and gets a window's Metal layer from Wine's Mac
 diff --git a/win64/win64.mk b/win64/win64.mk
-index 32d85f3..c579a0a 100644
+index 32d85f3..a1da6a5 100644
 --- a/win64/win64.mk
 +++ b/win64/win64.mk
 @@ -16,7 +16,15 @@
@@ -276,7 +28,7 @@ index 32d85f3..c579a0a 100644
  
  # ---- runtime ----
  FW_RT_C = rt.c teb.c kernel32.c handles.c files.c vulkan.c display.c window.c bcrypt.c input.c xaudio2.c pdh.c \
-@@ -169,18 +177,18 @@ LDFLAGS ?= $(ARCH) -Wl,-export_dynamic -Wl,-segaddr,__GUEST,0x140000000 -Wl,-seg
+@@ -169,18 +177,26 @@ LDFLAGS ?= $(ARCH) -Wl,-export_dynamic -Wl,-segaddr,__GUEST,0x140000000 -Wl,-seg
             -framework OpenGL -framework IOSurface -framework Security -framework IOKit
  else
  # iOS loads an app at a random address, so segments can't hold the guest ranges: rt.c maps them when the app starts
@@ -288,17 +40,26 @@ index 32d85f3..c579a0a 100644
             -framework Metal -framework IOSurface -framework Security -framework UniformTypeIdentifiers \
 -           -weak_framework TouchController
 +           $(if $(wildcard $(IOS_SDK)/System/Library/Frameworks/TouchController.framework),-weak_framework TouchController)
++endif
++
++ifeq ($(PLATFORM_IS_IOS),1)
++# An iOS app's Info.plist lives in the bundle; an embedded __info_plist would make
++# the code signature's Info slot describe a different plist than the bundle's.
++BOOT_INFO_PLIST_SECTION =
++else
++BOOT_INFO_PLIST_SECTION = -Wl,-sectcreate,__TEXT,__info_plist,$(W64)/runtime/boot-Info.plist
  endif
  
  $(BUILD)/boot: $(BUILD)/libgame.a $(EXTRA_LIBS) $(EXTRA_LIBS_FORCE) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/fw/boot.o $(W64)/runtime/boot-Info.plist
- 	$(CC) $(LDFLAGS) $(PGO_LDFLAGS) -Wl,-sectcreate,__TEXT,__info_plist,$(W64)/runtime/boot-Info.plist $(BUILD)/fw/boot.o $(RT_OBJ) $(GAME_OBJ) \
+-	$(CC) $(LDFLAGS) $(PGO_LDFLAGS) -Wl,-sectcreate,__TEXT,__info_plist,$(W64)/runtime/boot-Info.plist $(BUILD)/fw/boot.o $(RT_OBJ) $(GAME_OBJ) \
++	$(CC) $(LDFLAGS) $(PGO_LDFLAGS) $(BOOT_INFO_PLIST_SECTION) $(BUILD)/fw/boot.o $(RT_OBJ) $(GAME_OBJ) \
  	    $(BUILD)/libgame.a $(EXTRA_LIBS) $(foreach l,$(EXTRA_LIBS_FORCE),-Wl,-force_load,$(l)) $(HOST_LIBS) \
 -	    $(OPENSSL_LIBS) -o $@
 +	    $(DXMT_LINK_FLAGS) $(OPENSSL_LIBS) -o $@
  boot: $(BUILD)/boot
  # the runtime alone (no translated game): a quick compile check
  runtime: $(RT_OBJ) $(GAME_OBJ) $(BUILD)/fw/boot.o
-@@ -195,6 +203,8 @@ IOS_PROFILE ?=
+@@ -195,6 +211,8 @@ IOS_PROFILE ?=
  IOS_ENTITLEMENTS ?=
  # the app's icon: an image, or (unset) the icon of the game's own executable, as the Mac app has it
  IOS_ICON ?=
@@ -307,7 +68,7 @@ index 32d85f3..c579a0a 100644
  # IOS_TOUCH_CONTROLS=1: on-screen controller buttons and sticks while no controller is connected (off by default)
  IOS_TOUCH_CONTROLS ?=
  # KosmicKrisp for iOS, when `make kosmickrisp PLATFORM=ios` has staged it: the driver in the app's Frameworks, its
-@@ -208,7 +218,7 @@ app: $(BUILD)/boot
+@@ -208,7 +226,7 @@ app: $(BUILD)/boot
  	    --display-name "$(APP_DISPLAY)" --bundle-id $(BUNDLE_ID) --platform $(PLATFORM) --min-ios $(IOS_MIN) \
  	    $(if $(IOS_SIGN),--sign "$(IOS_SIGN)") $(if $(IOS_PROFILE),--profile "$(IOS_PROFILE)") \
  	    $(if $(IOS_ENTITLEMENTS),--entitlements "$(IOS_ENTITLEMENTS)") \
@@ -316,7 +77,7 @@ index 32d85f3..c579a0a 100644
  	    $(if $(IOS_TOUCH_CONTROLS),--touch-controls) $(IOS_APP_FLAGS)
  else
  app: $(BUILD)/boot
-@@ -223,10 +233,12 @@ $(W64)/runtime/vk_thunks.h: $(W64)/tools/gen_vk.py $(FW)/third_party/vulkan/incl
+@@ -223,10 +241,12 @@ $(W64)/runtime/vk_thunks.h: $(W64)/tools/gen_vk.py $(FW)/third_party/vulkan/incl
  $(BUILD)/fw/vulkan.o: $(W64)/runtime/vk_thunks.h
  
  # ---- OpenGL thunks (generated from the macOS SDK's OpenGL/gl3.h) ----
@@ -329,7 +90,7 @@ index 32d85f3..c579a0a 100644
  
  # ---- instruction fuzzer: every instruction form the exe uses, translated vs. original x86 (under Rosetta) ----
  fuzz:
-@@ -240,8 +252,10 @@ include $(FW)/kosmickrisp/kosmickrisp.mk
+@@ -240,8 +260,10 @@ include $(FW)/kosmickrisp/kosmickrisp.mk
  # $(BUILD)/dxmt, which make_app.py puts in the app.
  include $(FW)/dxmt/dxmt.mk
  DXMT_HEADERS = $(DXMT_DIR)/include/native
@@ -340,7 +101,7 @@ index 32d85f3..c579a0a 100644
  $(BUILD)/fw/optional/d3d11_thunks.h: $(W64)/tools/gen_d3d11.py $(DXMT_STAGE)/VERSION
  	@mkdir -p $(dir $@)
  	$(PYTHON) $(W64)/tools/gen_d3d11.py $(DXMT_HEADERS)/directx $@
-@@ -270,7 +284,7 @@ $$(BUILD)/$(3)/%.o: $(3)/%.c $$(W64)/runtime/cpu.h $$(W64)/runtime/tables.h
+@@ -270,7 +292,7 @@ $$(BUILD)/$(3)/%.o: $(3)/%.c $$(W64)/runtime/cpu.h $$(W64)/runtime/tables.h
  	@mkdir -p $$(dir $$@)
  	$$(CC) $$(GEN_CFLAGS) $(5) -c $$< -o $$@
  $$(BUILD)/lib$(1).a: $$($(1)_OBJ)
