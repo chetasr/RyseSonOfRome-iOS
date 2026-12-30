@@ -65,9 +65,10 @@ def copy_file(src, dst, progress=None):
 
 
 def copy_tree(src, dst):
-    """Recursively copy without preserving permissions/timestamps."""
+    """Recursively copy without preserving permissions/timestamps; skip files already present with the same size."""
     os.makedirs(dst, exist_ok=True)
     total = 0
+    skipped = 0
     for root, dirs, files in os.walk(src):
         rel = os.path.relpath(root, src)
         out_dir = dst if rel == "." else os.path.join(dst, rel)
@@ -79,10 +80,21 @@ def copy_tree(src, dst):
                 if os.path.lexists(out_path):
                     os.unlink(out_path)
                 os.symlink(os.readlink(in_path), out_path)
+                continue
+            size = os.path.getsize(in_path)
+            if os.path.isfile(out_path) and os.path.getsize(out_path) == size:
+                skipped += size
+                continue
+            if size >= (64 << 20):
+                rel_name = os.path.join(rel, name) if rel != "." else name
+                print(f"  copying {rel_name} ({size >> 20} MiB)", flush=True)
+                copy_file(in_path, out_path, progress=lambda done, total_size, n=rel_name: print(
+                    f"    {n}: {done >> 20}/{total_size >> 20} MiB", flush=True)
+                    if done == total_size or done // (256 << 20) != (done - (4 << 20)) // (256 << 20) else None)
             else:
                 copy_file(in_path, out_path)
-                total += os.path.getsize(in_path)
-    print(f"  copied {total} bytes", flush=True)
+            total += size
+    print(f"  copied {total} bytes, skipped {skipped} bytes already present", flush=True)
 
 
 def load_plist(path):
