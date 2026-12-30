@@ -1,0 +1,250 @@
+diff --git a/host/ios/touch_controls.m b/host/ios/touch_controls.m
+index a2ce6ac..29080e0 100644
+--- a/host/ios/touch_controls.m
++++ b/host/ios/touch_controls.m
+@@ -7,7 +7,12 @@
+ #import <GameController/GameController.h>
+ #import <Metal/Metal.h>
+ #import <QuartzCore/CAMetalLayer.h>
++#if __has_include(<TouchController/TouchController.h>)
+ #import <TouchController/TouchController.h>
++#define HAVE_TOUCH_CONTROLLER 1
++#else
++#define HAVE_TOUCH_CONTROLLER 0
++#endif
+ #import <UIKit/UIKit.h>
+ #include <stdlib.h>
+ #include "host/ios/app.h"
+@@ -24,6 +29,7 @@ static BOOL touch_controls_wanted(void) {
+ 
+ // ---------------- TouchController (iOS 26 and later) ----------------
+ 
++#if HAVE_TOUCH_CONTROLLER
+ // A see-through layer over the game's windows that TouchController draws its controls into. A touch on a control is
+ // the controls'; any other touch passes through to the game's window below.
+ API_AVAILABLE(ios(26.0))
+@@ -165,6 +171,7 @@ API_AVAILABLE(ios(26.0))
+ }
+ 
+ @end
++#endif
+ 
+ // ---------------- showing them ----------------
+ 
+@@ -174,10 +181,12 @@ static BOOL controls_shown;
+ 
+ // The controller the on-screen controls appear as.
+ static GCController *on_screen_controller(void) {
++#if HAVE_TOUCH_CONTROLLER
+     if (@available(iOS 26.0, *)) {
+         if (controls_view)
+             return ((HostTouchControlsView *)controls_view).controller.controller;
+     }
++#endif
+     return virtual_controller.controller;
+ }
+ 
+@@ -193,6 +202,7 @@ static void show_controls(BOOL show) {
+     if (show == controls_shown)
+         return;
+     controls_shown = show;
++#if HAVE_TOUCH_CONTROLLER
+     if (@available(iOS 26.0, *)) {
+         if (controls_view) {
+             HostTouchControlsView *view = (HostTouchControlsView *)controls_view;
+@@ -204,6 +214,7 @@ static void show_controls(BOOL show) {
+             return;
+         }
+     }
++#endif
+     if (show)
+         [virtual_controller connectWithReplyHandler:nil];
+     else
+@@ -226,6 +237,7 @@ static GCVirtualController *make_virtual_controller(void) {
+ void host_ios_touch_controls_start(void) {
+     if (!touch_controls_wanted())
+         return;
++#if HAVE_TOUCH_CONTROLLER
+     if (@available(iOS 26.0, *)) {
+         if (TCTouchController.isSupported) {
+             UIView *root = host_ios_root_controller().view;
+@@ -235,6 +247,7 @@ void host_ios_touch_controls_start(void) {
+             [root addSubview:controls_view];
+         }
+     }
++#endif
+     if (!controls_view)
+         virtual_controller = make_virtual_controller();
+     NSNotificationCenter *notifications = NSNotificationCenter.defaultCenter;
+diff --git a/host/platform.mk b/host/platform.mk
+index 35a83ac..f8f8913 100644
+--- a/host/platform.mk
++++ b/host/platform.mk
+@@ -10,11 +10,21 @@ IOS_MIN  ?= 18.0
+ ifeq ($(PLATFORM),macos)
+ TARGET_FLAGS = $(ARCH) -mmacosx-version-min=$(MACOS_MIN)
+ else ifeq ($(PLATFORM),ios)
+-IOS_SDK := $(shell xcrun --sdk iphoneos --show-sdk-path)
++IOS_SDK ?= $(shell if command -v xcrun >/dev/null 2>&1; then xcrun --sdk iphoneos --show-sdk-path 2>/dev/null; else ls -d "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS*.sdk 2>/dev/null | sort | tail -1; fi)
++IOS_LD64 ?= $(shell for p in "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/toolset/bin/orig/ld64.lld "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/toolset/bin/ld64.lld; do [ -x "$$p" ] && { echo "$$p"; break; }; done)
++ifeq ($(strip $(IOS_SDK)),)
++$(error PLATFORM=ios needs an iPhoneOS SDK (set IOS_SDK, or install xtool's Darwin SDK))
++endif
+ TARGET_FLAGS = -target arm64-apple-ios$(IOS_MIN) -isysroot $(IOS_SDK) -DHOST_IOS
++IOS_LINK_FLAGS = $(if $(IOS_LD64),--ld-path=$(IOS_LD64) -mlinker-version=950)
+ else ifeq ($(PLATFORM),ios-simulator)
+-IOS_SDK := $(shell xcrun --sdk iphonesimulator --show-sdk-path)
++IOS_SDK ?= $(shell if command -v xcrun >/dev/null 2>&1; then xcrun --sdk iphonesimulator --show-sdk-path 2>/dev/null; else ls -d "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator*.sdk 2>/dev/null | sort | tail -1; fi)
++IOS_LD64 ?= $(shell for p in "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/toolset/bin/orig/ld64.lld "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/toolset/bin/ld64.lld; do [ -x "$$p" ] && { echo "$$p"; break; }; done)
++ifeq ($(strip $(IOS_SDK)),)
++$(error PLATFORM=ios-simulator needs an iPhoneSimulator SDK (set IOS_SDK, or install xtool's Darwin SDK))
++endif
+ TARGET_FLAGS = -target arm64-apple-ios$(IOS_MIN)-simulator -isysroot $(IOS_SDK) -DHOST_IOS
++IOS_LINK_FLAGS = $(if $(IOS_LD64),--ld-path=$(IOS_LD64) -mlinker-version=950)
+ else
+ $(error PLATFORM is "$(PLATFORM)": it can be macos, ios or ios-simulator)
+ endif
+diff --git a/tools/make_ios_app.py b/tools/make_ios_app.py
+index dcbeac1..c2fb979 100644
+--- a/tools/make_ios_app.py
++++ b/tools/make_ios_app.py
+@@ -135,6 +135,10 @@ def entitlements_from_profile(profile, work):
+ 
+ 
+ def sign(path, identity, entitlements=None):
++    # Linux cross-builds package unsigned apps for LiveContainer; macOS keeps
++    # the upstream ad-hoc/device signing behavior.
++    if shutil.which("codesign") is None:
++        return
+     command = ["codesign", "--force", "--sign", identity or "-"]
+     if entitlements:
+         command += ["--entitlements", entitlements]
+@@ -160,6 +164,7 @@ def main():
+     parser.add_argument("--sign")
+     parser.add_argument("--profile")
+     parser.add_argument("--entitlements")
++    parser.add_argument("--icon-dir", help="pre-generated iOS AppIcon PNGs (Linux packaging without actool)")
+     options = parser.parse_args()
+ 
+     app = options.app.rstrip("/")
+@@ -186,6 +191,21 @@ def main():
+         if options.icon or options.icon_from_exe:
+             info.update(add_icon(app, options.icon, options.icon_from_exe, options.platform, options.min_ios))
+         plistlib.dump(info, f, fmt=plistlib.FMT_BINARY)
++    if options.icon_dir:
++        icon_dir = os.path.abspath(options.icon_dir)
++        if not os.path.isdir(icon_dir):
++            raise SystemExit(f"icon directory not found: {icon_dir}")
++        icon_names = []
++        for icon in sorted(os.listdir(icon_dir)):
++            if icon.endswith(".png"):
++                shutil.copy2(os.path.join(icon_dir, icon), os.path.join(app, icon))
++                icon_names.append(os.path.splitext(icon)[0])
++        if icon_names:
++            info = plistlib.load(open(os.path.join(app, "Info.plist"), "rb"))
++            info["CFBundleIcons"] = {"CFBundlePrimaryIcon": {"CFBundleIconFiles": icon_names,
++                                                              "CFBundleIconName": "AppIcon"}}
++            with open(os.path.join(app, "Info.plist"), "wb") as f:
++                plistlib.dump(info, f, fmt=plistlib.FMT_BINARY)
+     if options.profile:
+         shutil.copy2(options.profile, os.path.join(app, "embedded.mobileprovision"))
+ 
+@@ -200,8 +220,11 @@ def main():
+ 
+     print("built", app)
+     if options.platform == "ios" and not options.sign:
+-        print("note: signed ad hoc, which no device accepts: pass IOS_SIGN and IOS_PROFILE to make (docs/ios.md), "
+-              "or sign the app with your own tools")
++        if shutil.which("codesign"):
++            print("note: signed ad hoc, which no device accepts: pass IOS_SIGN and IOS_PROFILE to make (docs/ios.md), "
++                  "or sign the app with your own tools")
++        else:
++            print("note: unsigned iOS bundle (no codesign on this host); install through LiveContainer on device")
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/win64/win64.mk b/win64/win64.mk
+index 32d85f3..f237c7a 100644
+--- a/win64/win64.mk
++++ b/win64/win64.mk
+@@ -16,7 +16,15 @@
+ # kosmickrisp (build the Vulkan driver from Mesa), fuzz (differential instruction test), clean.
+ # Extra translated DLLs: see MODULE_RULES at the end.
+ 
+-CC        ?= clang
++ifeq ($(origin CC),default)
++CC        = clang
++endif
++ifeq ($(origin AR),default)
++AR        = llvm-ar
++endif
++ifeq ($(origin RANLIB),default)
++RANLIB    = llvm-ranlib
++endif
+ PYTHON    ?= python3
+ ARCH      ?= -arch arm64
+ MACOS_MIN ?= 26.0
+@@ -106,7 +114,7 @@ $(BUILD)/$(GEN_DIR)/%.o: $(GEN_DIR)/%.c $(W64)/runtime/cpu.h $(W64)/runtime/tabl
+ 	@mkdir -p $(dir $@)
+ 	$(CC) $(GEN_CFLAGS) -c $< -o $@
+ $(BUILD)/libgame.a: $(GEN_OBJ)
+-	rm -f $@; ar rcs $@ $^
++	rm -f $@; $(AR) rcs $@ $^
+ 
+ # ---- runtime ----
+ FW_RT_C = rt.c teb.c kernel32.c handles.c files.c vulkan.c display.c window.c bcrypt.c input.c xaudio2.c pdh.c \
+@@ -169,12 +177,12 @@ LDFLAGS ?= $(ARCH) -Wl,-export_dynamic -Wl,-segaddr,__GUEST,0x140000000 -Wl,-seg
+            -framework OpenGL -framework IOSurface -framework Security -framework IOKit
+ else
+ # iOS loads an app at a random address, so segments can't hold the guest ranges: rt.c maps them when the app starts
+-LDFLAGS ?= $(TARGET_FLAGS) -Wl,-export_dynamic \
++LDFLAGS ?= $(TARGET_FLAGS) $(IOS_LINK_FLAGS) -Wl,-export_dynamic \
+            -framework CoreGraphics -framework CoreFoundation -framework Foundation -framework UIKit \
+            -framework QuartzCore \
+            -framework AudioToolbox -framework AVFAudio -framework GameController -framework CoreHaptics \
+            -framework Metal -framework IOSurface -framework Security -framework UniformTypeIdentifiers \
+-           -weak_framework TouchController
++           $(if $(wildcard $(IOS_SDK)/System/Library/Frameworks/TouchController.framework),-weak_framework TouchController)
+ endif
+ 
+ $(BUILD)/boot: $(BUILD)/libgame.a $(EXTRA_LIBS) $(EXTRA_LIBS_FORCE) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/fw/boot.o $(W64)/runtime/boot-Info.plist
+@@ -195,6 +203,8 @@ IOS_PROFILE ?=
+ IOS_ENTITLEMENTS ?=
+ # the app's icon: an image, or (unset) the icon of the game's own executable, as the Mac app has it
+ IOS_ICON ?=
++# On Linux there is no sips/actool; the player supplies pre-generated icons through IOS_APP_FLAGS (--icon-dir).
++IOS_ICON_FROM_EXE = $(if $(shell command -v sips 2>/dev/null),--icon-from-exe $(GAME_EXE),)
+ # IOS_TOUCH_CONTROLS=1: on-screen controller buttons and sticks while no controller is connected (off by default)
+ IOS_TOUCH_CONTROLS ?=
+ # KosmicKrisp for iOS, when `make kosmickrisp PLATFORM=ios` has staged it: the driver in the app's Frameworks, its
+@@ -208,7 +218,7 @@ app: $(BUILD)/boot
+ 	    --display-name "$(APP_DISPLAY)" --bundle-id $(BUNDLE_ID) --platform $(PLATFORM) --min-ios $(IOS_MIN) \
+ 	    $(if $(IOS_SIGN),--sign "$(IOS_SIGN)") $(if $(IOS_PROFILE),--profile "$(IOS_PROFILE)") \
+ 	    $(if $(IOS_ENTITLEMENTS),--entitlements "$(IOS_ENTITLEMENTS)") \
+-	    $(if $(IOS_ICON),--icon "$(IOS_ICON)",--icon-from-exe $(GAME_EXE)) $(IOS_KOSMICKRISP_FLAGS) \
++	    $(if $(IOS_ICON),--icon "$(IOS_ICON)",$(IOS_ICON_FROM_EXE)) $(IOS_KOSMICKRISP_FLAGS) \
+ 	    $(if $(IOS_TOUCH_CONTROLS),--touch-controls) $(IOS_APP_FLAGS)
+ else
+ app: $(BUILD)/boot
+@@ -223,10 +233,12 @@ $(W64)/runtime/vk_thunks.h: $(W64)/tools/gen_vk.py $(FW)/third_party/vulkan/incl
+ $(BUILD)/fw/vulkan.o: $(W64)/runtime/vk_thunks.h
+ 
+ # ---- OpenGL thunks (generated from the macOS SDK's OpenGL/gl3.h) ----
++ifneq ($(PLATFORM_IS_IOS),1)
+ GL3_H = $(shell xcrun --show-sdk-path)/System/Library/Frameworks/OpenGL.framework/Headers/gl3.h
+ $(W64)/runtime/gl_thunks.h: $(W64)/tools/gen_gl.py
+ 	$(PYTHON) $(W64)/tools/gen_gl.py "$(GL3_H)" $@
+ $(BUILD)/fw/opengl.o: $(W64)/runtime/gl_thunks.h
++endif
+ 
+ # ---- instruction fuzzer: every instruction form the exe uses, translated vs. original x86 (under Rosetta) ----
+ fuzz:
+@@ -270,7 +282,7 @@ $$(BUILD)/$(3)/%.o: $(3)/%.c $$(W64)/runtime/cpu.h $$(W64)/runtime/tables.h
+ 	@mkdir -p $$(dir $$@)
+ 	$$(CC) $$(GEN_CFLAGS) $(5) -c $$< -o $$@
+ $$(BUILD)/lib$(1).a: $$($(1)_OBJ)
+-	rm -f $$@; ar rcs $$@ $$^
++	rm -f $$@; $(AR) rcs $$@ $$^
+ .PHONY: gen-$(1)
+ endef
+ 

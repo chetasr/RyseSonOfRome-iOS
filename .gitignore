@@ -3,7 +3,7 @@
 /.cache/
 /assets/
 /build/
-/build-*/
+build-*/
 /game/
 *.ipa
 *.app
