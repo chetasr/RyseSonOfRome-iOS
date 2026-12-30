@@ -20,8 +20,8 @@ selfIdentity.plist
 # Game-derived content and generated code: player-supplied, never committed
 orig*
 orig.exe
-gen/
-gen_*/
+/gen/
+/gen_*/
 *.log
 __pycache__/
 *.pyc
