@@ -232,10 +232,10 @@ index 31f21e7..8a22cdc 100644
          uint8_t ostream[0x68];
 diff --git a/win64/runtime/msvcr.c b/win64/runtime/msvcr.c
 new file mode 100644
-index 0000000..86bf285
+index 0000000..055e1fc
 --- /dev/null
 +++ b/win64/runtime/msvcr.c
-@@ -0,0 +1,444 @@
+@@ -0,0 +1,573 @@
 +// MSVCR100.dll compatibility for games linked against the pre-UCRT MSVC runtime.
 +// Each handler forwards to the equivalent UCRT/vcruntime implementation.
 +#include "rt.h"
@@ -576,6 +576,7 @@ index 0000000..86bf285
 +#include <stdlib.h>
 +#include <string.h>
 +#include <math.h>
++#include <wchar.h>
 +#include "ucrt.h"
 +
 +static int msvcr_fmode = 0x4000;
@@ -680,6 +681,134 @@ index 0000000..86bf285
 +    if (env_out) wr64(env_out, G(env));
 +    RET(0);
 +}
++
++// Simple MSVCRT string, conversion and error helpers that predate the UCRT.
++#include <errno.h>
++#include <stdio.h>
++#include <string.h>
++
++static char *msvcr_strtok_state;
++void I_msvcr100_dll_strtok(CPU *c) {
++    RET(G(strtok_r(PTR(A0), PTR(A1), &msvcr_strtok_state)));
++}
++void I_msvcr100_dll_perror(CPU *c) {
++    const char *prefix = PTR(A0);
++    const char *message = strerror(errno);
++    rt_log("%s%s%s\n", prefix ? prefix : "", prefix && *prefix ? ": " : "", message);
++}
++void I_msvcr100_dll_memcpy_s(CPU *c) {
++    if (A3 > A1) {
++        RET(22);
++        return;
++    }
++    memcpy(PTR(A0), PTR(A2), A3);
++    RET(0);
++}
++static int msvcr_memicmp(const void *left, const void *right, size_t length, int underscore) {
++    (void)underscore;
++    const unsigned char *a = left, *b = right;
++    for (size_t i = 0; i < length; i++) {
++        int x = a[i], y = b[i];
++        if (x >= 'A' && x <= 'Z') x += 'a' - 'A';
++        if (y >= 'A' && y <= 'Z') y += 'a' - 'A';
++        if (x != y) return x - y;
++    }
++    return 0;
++}
++void I_msvcr100_dll__memicmp(CPU *c) {
++    RET((uint32_t)msvcr_memicmp(PTR(A0), PTR(A1), A2, 1));
++}
++static char *msvcr_itoa_impl(char *out, char *end, long long value, unsigned radix) {
++    char tmp[70];
++    int negative = value < 0 && radix == 10;
++    unsigned long long n = negative ? (unsigned long long)(-(value + 1)) + 1 : (unsigned long long)value;
++    int i = 0;
++    do {
++        int d = (int)(n % radix);
++        tmp[i++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
++        n /= radix;
++    } while (n);
++    if (negative) out[end ? 0 : 0] = '\0';
++    char *p = out;
++    if (negative) *p++ = '-';
++    while (i) *p++ = tmp[--i];
++    *p = '\0';
++    return out;
++}
++void I_msvcr100_dll__itoa(CPU *c) {
++    char *out = PTR(A0);
++    msvcr_itoa_impl(out, NULL, (int32_t)A1, A2);
++    RET(G(out));
++}
++void I_msvcr100_dll__itoa_s(CPU *c) {
++    char *out = PTR(A0);
++    if (!out || A1 == 0) { RET(22); return; }
++    msvcr_itoa_impl(out, NULL, (int32_t)A2, A3);
++    RET(0);
++}
++void I_msvcr100_dll__ltoa(CPU *c) {
++    char *out = PTR(A0);
++    msvcr_itoa_impl(out, NULL, (int32_t)A1, A2);
++    RET(G(out));
++}
++void I_msvcr100_dll__ultoa(CPU *c) {
++    char *out = PTR(A0);
++    msvcr_itoa_impl(out, NULL, (uint32_t)A1, (unsigned)A2);
++    RET(G(out));
++}
++void I_msvcr100_dll__ui64toa(CPU *c) {
++    char *out = PTR(A0);
++    msvcr_itoa_impl(out, NULL, 0, 10);
++    // full 64-bit unsigned conversion
++    char tmp[70]; int i = 0; unsigned long long n = A1; unsigned radix = (unsigned)A2 ? (unsigned)A2 : 10;
++    do { int d = (int)(n % radix); tmp[i++] = (char)(d < 10 ? '0' + d : 'a' + d - 10); n /= radix; } while (n);
++    while (i) *out++ = tmp[--i];
++    *out = '\0';
++    RET(A0);
++}
++void I_msvcr100_dll_ldiv(CPU *c) {
++    int32_t numer = (int32_t)A0, denom = (int32_t)A1;
++    int32_t quot = denom ? numer / denom : 0;
++    int32_t rem = denom ? numer % denom : 0;
++    RET((uint64_t)((uint32_t)quot) | ((uint64_t)((uint32_t)rem) << 32));
++}
++void I_msvcr100_dll_strcoll(CPU *c) {
++    RET((uint32_t)strcmp(PTR(A0), PTR(A1)));
++}
++void I_msvcr100_dll_wcscoll(CPU *c) {
++    RET((uint32_t)wcscmp(PTR(A0), PTR(A1)));
++}
++void I_msvcr100_dll_wctomb(CPU *c) {
++    uint16_t ch = (uint16_t)A1;
++    if (A0) {
++        if (ch < 0x80) ((char *)PTR(A0))[0] = (char)ch;
++        else if (ch < 0x800) { ((char *)PTR(A0))[0] = (char)(0xc0 | (ch >> 6)); ((char *)PTR(A0))[1] = (char)(0x80 | (ch & 0x3f)); }
++        else { ((char *)PTR(A0))[0] = (char)(0xe0 | (ch >> 12)); ((char *)PTR(A0))[1] = (char)(0x80 | ((ch >> 6) & 0x3f)); ((char *)PTR(A0))[2] = (char)(0x80 | (ch & 0x3f)); }
++    }
++    RET(ch < 0x80 ? 1 : ch < 0x800 ? 2 : 3);
++}
++
++extern void I_api_ms_win_crt_runtime_l1_1_0_dll__crt_atexit(CPU *);
++void I_msvcr100_dll__onexit(CPU *c) {
++    uint64_t function = A0;
++    if (!function) {
++        RET(0);
++        return;
++    }
++    CPU call = *c;
++    call.rcx = function;
++    I_api_ms_win_crt_runtime_l1_1_0_dll__crt_atexit(&call);
++    RET(function);
++}
++void I_msvcr100_dll___dllonexit(CPU *c) {
++    uint64_t function = A0;
++    if (function) {
++        CPU call = *c;
++        call.rcx = function;
++        I_api_ms_win_crt_runtime_l1_1_0_dll__crt_atexit(&call);
++    }
++    RET(function);
++}
 diff --git a/win64/runtime/optional/d3d11_dxmt.c b/win64/runtime/optional/d3d11_dxmt.c
 index e2f46de..d500d31 100644
 --- a/win64/runtime/optional/d3d11_dxmt.c
@@ -735,7 +864,7 @@ index 455a6c6..e8d3519 100644
  // Microsoft-format printf over a guest format string and a Win64 va_list (a guest pointer to 8-byte slots).
  // wide: the format and the output are UTF-16; options: the UCRT's _CRT_INTERNAL_PRINTF_* options word.
 diff --git a/win64/runtime/ucrt_stdio.c b/win64/runtime/ucrt_stdio.c
-index d88480d..e8ae8e7 100644
+index d88480d..efce5fb 100644
 --- a/win64/runtime/ucrt_stdio.c
 +++ b/win64/runtime/ucrt_stdio.c
 @@ -555,6 +555,7 @@ typedef struct {
@@ -756,6 +885,160 @@ index d88480d..e8ae8e7 100644
  // a Microsoft fopen mode ("rb", "wt", "a+, ccs=UTF-8", "rN"...) as a host one
  static void host_mode(const char *mode, char *out, int *text) {
      int length = 0;
+@@ -1683,3 +1687,125 @@ API(filesystem, _findclose) {
+ API(math, _fdopen) {
+     I_api_ms_win_crt_stdio_l1_1_0_dll__fdopen(c);
+ }
++
++// ---------------- legacy MSVCR100 stdio entry points ----------------
++static void msvcr_collect_va(CPU *c, int fixed, uint64_t *slots) {
++    for (int i = 0; i < 32; i++) {
++        int index = fixed + i;
++        switch (index) {
++        case 0: slots[i] = c->rcx; break;
++        case 1: slots[i] = c->rdx; break;
++        case 2: slots[i] = c->r8; break;
++        case 3: slots[i] = c->r9; break;
++        default: slots[i] = rd64(c->rsp + 8 + 8ull * (unsigned)index); break;
++        }
++    }
++}
++static int64_t msvcr_format_file(uint64_t file, const void *format, uint64_t arguments, int wide) {
++    GFile *gfile = gfile_of(file);
++    if (!gfile)
++        return -1;
++    size_t length;
++    void *text = ucrt_format(wide, 0, format, arguments, &length);
++    char *utf8 = wide ? w16_to_utf8(text) : text;
++    size_t utf8_length = wide ? strlen(utf8) : length;
++    if (gfile->std > 1)
++        std_write(gfile, utf8, utf8_length);
++    else if (gfile->host_file)
++        fwrite(utf8, 1, utf8_length, gfile->host_file);
++    if (wide)
++        free(utf8);
++    free(text);
++    return (int64_t)length;
++}
++void I_msvcr100_dll_printf(CPU *c) {
++    uint64_t args[32];
++    msvcr_collect_va(c, 1, args);
++    RET((uint64_t)msvcr_format_file(G(&g_std[1]), PTR(A0), G(args), 0));
++}
++void I_msvcr100_dll_fprintf(CPU *c) {
++    uint64_t args[32];
++    msvcr_collect_va(c, 2, args);
++    RET((uint64_t)msvcr_format_file(A0, PTR(A1), G(args), 0));
++}
++void I_msvcr100_dll_vfprintf(CPU *c) {
++    RET((uint64_t)msvcr_format_file(A0, PTR(A1), A2, 0));
++}
++void I_msvcr100_dll_sprintf(CPU *c) {
++    uint64_t args[32];
++    msvcr_collect_va(c, 2, args);
++    size_t length;
++    void *text = ucrt_format(0, 0, PTR(A1), G(args), &length);
++    RET((uint64_t)put_sprintf(0, 0, A0, TRUNCATE, text, length));
++    free(text);
++}
++void I_msvcr100_dll_sprintf_s(CPU *c) {
++    uint64_t args[32];
++    msvcr_collect_va(c, 3, args);
++    size_t length;
++    void *text = ucrt_format(0, 0, PTR(A2), G(args), &length);
++    RET((uint64_t)put_sprintf_s(0, A0, A1, text, length));
++    free(text);
++}
++void I_msvcr100_dll_vsprintf(CPU *c) {
++    size_t length;
++    void *text = ucrt_format(0, 0, PTR(A1), A2, &length);
++    RET((uint64_t)put_sprintf(0, 0, A0, TRUNCATE, text, length));
++    free(text);
++}
++void I_msvcr100_dll_vsprintf_s(CPU *c) {
++    size_t length;
++    void *text = ucrt_format(0, 0, PTR(A2), A3, &length);
++    RET((uint64_t)put_sprintf_s(0, A0, A1, text, length));
++    free(text);
++}
++void I_msvcr100_dll__snprintf(CPU *c) {
++    uint64_t args[32];
++    msvcr_collect_va(c, 3, args);
++    size_t length;
++    void *text = ucrt_format(0, 0, PTR(A2), G(args), &length);
++    RET((uint64_t)put_sprintf(0, 0, A0, A1, text, length));
++    free(text);
++}
++void I_msvcr100_dll__snprintf_s(CPU *c) {
++    uint64_t args[32];
++    msvcr_collect_va(c, 4, args);
++    size_t length;
++    void *text = ucrt_format(0, 0, PTR(A3), G(args), &length);
++    RET((uint64_t)put_snprintf_s(0, A0, A1, A2, text, length));
++    free(text);
++}
++void I_msvcr100_dll__vsnprintf(CPU *c) {
++    size_t length;
++    void *text = ucrt_format(0, 0, PTR(A2), A3, &length);
++    RET((uint64_t)put_sprintf(0, 0, A0, A1, text, length));
++    free(text);
++}
++void I_msvcr100_dll__vsnprintf_s(CPU *c) {
++    size_t length;
++    void *text = ucrt_format(0, 0, PTR(A3), AN(4), &length);
++    RET((uint64_t)put_snprintf_s(0, A0, A1, A2, text, length));
++    free(text);
++}
++void I_msvcr100_dll__vscprintf(CPU *c) {
++    size_t length;
++    void *text = ucrt_format(0, 0, PTR(A0), A1, &length);
++    free(text);
++    RET((uint64_t)length);
++}
++void I_msvcr100_dll_sscanf(CPU *c) {
++    uint64_t args[32];
++    msvcr_collect_va(c, 2, args);
++    const char *input = PTR(A0);
++    RET((uint64_t)(int64_t)do_scanf(0, 0, input, strlen(input), PTR(A1), G(args)));
++}
++void I_msvcr100_dll_sscanf_s(CPU *c) {
++    I_msvcr100_dll_sscanf(c);
++}
++void I_msvcr100_dll__snscanf(CPU *c) {
++    uint64_t args[32];
++    msvcr_collect_va(c, 3, args);
++    const char *input = PTR(A0);
++    size_t length = strnlen(input, A1);
++    RET((uint64_t)(int64_t)do_scanf(0, 0, input, length, PTR(A2), G(args)));
++}
+diff --git a/win64/tools/translator/discovery.py b/win64/tools/translator/discovery.py
+index 1afb7ce..8e4b0db 100644
+--- a/win64/tools/translator/discovery.py
++++ b/win64/tools/translator/discovery.py
+@@ -176,6 +176,23 @@ class Translator:
+                 continue
+             if self.can_start(pointer, covered):
+                 starts.add(pointer)
++        if not pe.relocs:
++            # A protected/relocation-stripped image still has absolute code pointers in its data sections
++            # (CRT initializer tables, vtables, callbacks); no .reloc table names them.
++            scanned = 0
++            for name, address, virtual_size, file_offset, raw_size, characteristics in pe.sections:
++                if characteristics & 0x20000000 or name in (".pdata", ".rsrc"):
++                    continue
++                try:
++                    data = pe.read(address, raw_size)
++                except KeyError:
++                    continue
++                for offset in range(0, len(data) - 7, 8):
++                    pointer = struct.unpack_from("<Q", data, offset)[0] + pe.delta
++                    if self.can_start(pointer, covered):
++                        starts.add(pointer)
++                        scanned += 1
++            print("data code pointers: %d" % scanned)
+         self.scan_leaf_functions(code, sweep, covered, starts)
+         starts = {start for start in starts if start not in pe.chain_parent}
+         starts = self.drop_mid_instruction_starts(sweep, starts)
 diff --git a/win64/win64.mk b/win64/win64.mk
 index 32d85f3..3ebdbe2 100644
 --- a/win64/win64.mk
