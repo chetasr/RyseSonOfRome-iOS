@@ -25,3 +25,5 @@ orig.exe
 *.log
 __pycache__/
 *.pyc
+
+.venv/
