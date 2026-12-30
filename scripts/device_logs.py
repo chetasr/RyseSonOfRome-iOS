@@ -5,7 +5,7 @@ import os
 import shutil
 import sys
 
-from livecontainer_push import MOUNT, current_documents, load_plist, mount_livecontainer, resolve_livecontainer_bundle, unmount_livecontainer
+from livecontainer_push import MOUNT, load_plist, mount_livecontainer, resolve_livecontainer_bundle, unmount_livecontainer
 
 
 def main():
@@ -20,8 +20,12 @@ def main():
     args.livecontainer_bundle = resolve_livecontainer_bundle(args.livecontainer_bundle)
     mount_livecontainer(args.livecontainer_bundle)
     try:
-        documents = current_documents(args.bundle_id)
-        data_dir = os.path.dirname(documents)
+        app_dir = os.path.join(MOUNT, "Applications", args.bundle_id + ".app")
+        data_uuid = load_plist(os.path.join(app_dir, "LCAppInfo.plist")).get("LCDataUUID")
+        if not data_uuid:
+            print(f"no LCDataUUID for {args.bundle_id}", file=sys.stderr)
+            return 1
+        data_dir = os.path.join(MOUNT, "Data", "Application", data_uuid)
         logs = os.path.join(data_dir, "Library", "Logs")
         paths = [os.path.join(logs, args.log_name)]
         if args.all:

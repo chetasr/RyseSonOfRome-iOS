@@ -1,5 +1,763 @@
+diff --git a/dxmt/dxmt.mk b/dxmt/dxmt.mk
+index d6d66e5..ccfc2e6 100644
+--- a/dxmt/dxmt.mk
++++ b/dxmt/dxmt.mk
+@@ -9,7 +9,7 @@
+ #
+ # DXMT is under the LGPL 2.1 (as FFmpeg is): an app carries its libraries as separate files with their licence,
+ # and the source they were built from is the submodule's commit with the patch here.
+-DXMT_DIR   = $(FW)/third_party/dxmt
++DXMT_DIR   ?= $(FW)/third_party/dxmt
+ DXMT_BUILD = $(BUILD)/dxmt-build
+ DXMT_STAGE = $(BUILD)/dxmt
+ # DXMT's shader converter is built on LLVM 15's bitcode writer and no other version's. Homebrew's llvm@15 isn't kept
+@@ -23,6 +23,34 @@ DXMT_LLVM = $$(cd $(DXMT_LLVM_DIR) && pwd -P)/install
+ # Like the runtime and KosmicKrisp, the libraries target the app's minimum macOS. Meson keeps these from the first
+ # setup: remove $(DXMT_BUILD) after changing MACOS_MIN.
+ DXMT_MIN = -mmacosx-version-min=$(MACOS_MIN)
++ifeq ($(PLATFORM_IS_IOS),1)
++DXMT_IOS_BUILD ?= $(BUILD)/dxmt-ios-build
++DXMT_IOS_LLVM ?= $(CURDIR)/third_party/llvm-ios-install
++DXMT_IOS_HEADERS ?= $(CURDIR)/dxmt-generated-ios
++DXMT_IOS_BUILD_SCRIPT ?= $(DXMT_DIR)/build-ios.sh
++DXMT_LLVM_LICENSE ?= $(CURDIR)/third_party/llvm-project/llvm/LICENSE.TXT
++DXMT_ARCHIVE = $(DXMT_STAGE)/libdxmt_ios.a
++DXMT_LLVM_LIBS = $(shell grep '^/' $(DXMT_STAGE)/link.txt 2>/dev/null)
++ifeq ($(D3D11_BACKEND),dxmt)
++DXMT_LINK_FLAGS = -Wl,-force_load,$(DXMT_ARCHIVE) $(DXMT_LLVM_LIBS) -framework MetalFX -lsqlite3 -lobjc -lc++
++else
++DXMT_LINK_FLAGS =
++endif
++dxmt: $(DXMT_ARCHIVE)
++$(DXMT_ARCHIVE): $(DXMT_IOS_BUILD_SCRIPT)
++	@test -f $(DXMT_DIR)/src/winemetal/unix/winemetal_unix.c || { echo "missing DXMT source at $(DXMT_DIR)" >&2; exit 1; }
++	@mkdir -p $(DXMT_STAGE)
++	DXMT_SRC="$(DXMT_DIR)" DXMT_IOS_BUILD="$(DXMT_IOS_BUILD)" LLVM_IOS_INSTALL="$(DXMT_IOS_LLVM)" DXMT_IOS_HEADERS="$(DXMT_IOS_HEADERS)" "$(DXMT_IOS_BUILD_SCRIPT)"
++	cp "$(DXMT_IOS_BUILD)/libdxmt_ios.a" "$(DXMT_ARCHIVE)"
++	cp "$(DXMT_IOS_BUILD)/link.txt" "$(DXMT_STAGE)/link.txt"
++	printf 'dxmt %s\n' "$$(git -c safe.directory='$(DXMT_DIR)' -C '$(DXMT_DIR)' rev-parse HEAD 2>/dev/null || echo unknown)" > "$(DXMT_STAGE)/VERSION"
++	cp "$(DXMT_DIR)/LICENSE" "$(DXMT_STAGE)/LICENSE-dxmt"
++	cat "$(FW)/dxmt/patches/"*.patch > "$(DXMT_STAGE)/PATCHES" 2>/dev/null || true
++	cp "$(DXMT_LLVM_LICENSE)" "$(DXMT_STAGE)/LICENSE-llvm.txt" 2>/dev/null || true
++	printf 'libdxmt_ios.a: DXMT (https://github.com/3Shain/dxmt), LGPL 2.1, see LICENSE-dxmt; built from the commit in VERSION with the patches in PATCHES.\nIt contains parts of LLVM (https://llvm.org), Apache-2.0 with LLVM exceptions, see LICENSE-llvm.txt.\n' > "$(DXMT_STAGE)/THIRD_PARTY.txt"
++$(DXMT_STAGE)/VERSION: $(DXMT_ARCHIVE)
++	@test -f $@
++else
+ dxmt:
+ 	@test -f $(DXMT_DIR)/meson.build || git -C $(FW) submodule update --init third_party/dxmt
+ 	@test -f $(DXMT_DIR)/include/native/directx/d3d11.h || \
+@@ -56,3 +84,4 @@ dxmt:
+ 	printf 'd3d11.dylib, dxgi.dylib, d3d10core.dylib, winemetal.dylib: DXMT (https://github.com/3Shain/dxmt), LGPL 2.1, see LICENSE-dxmt; built from the commit in VERSION with the patches in PATCHES.\nThey contain parts of LLVM (https://llvm.org), Apache-2.0 license with LLVM exceptions, see LICENSE-llvm.txt.\n' > $(DXMT_STAGE)/THIRD_PARTY.txt
+ 	@cat $(DXMT_STAGE)/VERSION
+ .PHONY: dxmt
++endif
+diff --git a/host/ios/touch_controls.m b/host/ios/touch_controls.m
+index a2ce6ac..29080e0 100644
+--- a/host/ios/touch_controls.m
++++ b/host/ios/touch_controls.m
+@@ -7,7 +7,12 @@
+ #import <GameController/GameController.h>
+ #import <Metal/Metal.h>
+ #import <QuartzCore/CAMetalLayer.h>
++#if __has_include(<TouchController/TouchController.h>)
+ #import <TouchController/TouchController.h>
++#define HAVE_TOUCH_CONTROLLER 1
++#else
++#define HAVE_TOUCH_CONTROLLER 0
++#endif
+ #import <UIKit/UIKit.h>
+ #include <stdlib.h>
+ #include "host/ios/app.h"
+@@ -24,6 +29,7 @@ static BOOL touch_controls_wanted(void) {
+ 
+ // ---------------- TouchController (iOS 26 and later) ----------------
+ 
++#if HAVE_TOUCH_CONTROLLER
+ // A see-through layer over the game's windows that TouchController draws its controls into. A touch on a control is
+ // the controls'; any other touch passes through to the game's window below.
+ API_AVAILABLE(ios(26.0))
+@@ -165,6 +171,7 @@ API_AVAILABLE(ios(26.0))
+ }
+ 
+ @end
++#endif
+ 
+ // ---------------- showing them ----------------
+ 
+@@ -174,10 +181,12 @@ static BOOL controls_shown;
+ 
+ // The controller the on-screen controls appear as.
+ static GCController *on_screen_controller(void) {
++#if HAVE_TOUCH_CONTROLLER
+     if (@available(iOS 26.0, *)) {
+         if (controls_view)
+             return ((HostTouchControlsView *)controls_view).controller.controller;
+     }
++#endif
+     return virtual_controller.controller;
+ }
+ 
+@@ -193,6 +202,7 @@ static void show_controls(BOOL show) {
+     if (show == controls_shown)
+         return;
+     controls_shown = show;
++#if HAVE_TOUCH_CONTROLLER
+     if (@available(iOS 26.0, *)) {
+         if (controls_view) {
+             HostTouchControlsView *view = (HostTouchControlsView *)controls_view;
+@@ -204,6 +214,7 @@ static void show_controls(BOOL show) {
+             return;
+         }
+     }
++#endif
+     if (show)
+         [virtual_controller connectWithReplyHandler:nil];
+     else
+@@ -226,6 +237,7 @@ static GCVirtualController *make_virtual_controller(void) {
+ void host_ios_touch_controls_start(void) {
+     if (!touch_controls_wanted())
+         return;
++#if HAVE_TOUCH_CONTROLLER
+     if (@available(iOS 26.0, *)) {
+         if (TCTouchController.isSupported) {
+             UIView *root = host_ios_root_controller().view;
+@@ -235,6 +247,7 @@ void host_ios_touch_controls_start(void) {
+             [root addSubview:controls_view];
+         }
+     }
++#endif
+     if (!controls_view)
+         virtual_controller = make_virtual_controller();
+     NSNotificationCenter *notifications = NSNotificationCenter.defaultCenter;
+diff --git a/host/platform.mk b/host/platform.mk
+index 35a83ac..f8f8913 100644
+--- a/host/platform.mk
++++ b/host/platform.mk
+@@ -10,11 +10,21 @@ IOS_MIN  ?= 18.0
+ ifeq ($(PLATFORM),macos)
+ TARGET_FLAGS = $(ARCH) -mmacosx-version-min=$(MACOS_MIN)
+ else ifeq ($(PLATFORM),ios)
+-IOS_SDK := $(shell xcrun --sdk iphoneos --show-sdk-path)
++IOS_SDK ?= $(shell if command -v xcrun >/dev/null 2>&1; then xcrun --sdk iphoneos --show-sdk-path 2>/dev/null; else ls -d "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS*.sdk 2>/dev/null | sort | tail -1; fi)
++IOS_LD64 ?= $(shell for p in "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/toolset/bin/orig/ld64.lld "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/toolset/bin/ld64.lld; do [ -x "$$p" ] && { echo "$$p"; break; }; done)
++ifeq ($(strip $(IOS_SDK)),)
++$(error PLATFORM=ios needs an iPhoneOS SDK (set IOS_SDK, or install xtool's Darwin SDK))
++endif
+ TARGET_FLAGS = -target arm64-apple-ios$(IOS_MIN) -isysroot $(IOS_SDK) -DHOST_IOS
++IOS_LINK_FLAGS = $(if $(IOS_LD64),--ld-path=$(IOS_LD64) -mlinker-version=950)
+ else ifeq ($(PLATFORM),ios-simulator)
+-IOS_SDK := $(shell xcrun --sdk iphonesimulator --show-sdk-path)
++IOS_SDK ?= $(shell if command -v xcrun >/dev/null 2>&1; then xcrun --sdk iphonesimulator --show-sdk-path 2>/dev/null; else ls -d "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator*.sdk 2>/dev/null | sort | tail -1; fi)
++IOS_LD64 ?= $(shell for p in "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/toolset/bin/orig/ld64.lld "$(HOME)"/.swiftpm/swift-sdks/darwin.artifactbundle/toolset/bin/ld64.lld; do [ -x "$$p" ] && { echo "$$p"; break; }; done)
++ifeq ($(strip $(IOS_SDK)),)
++$(error PLATFORM=ios-simulator needs an iPhoneSimulator SDK (set IOS_SDK, or install xtool's Darwin SDK))
++endif
+ TARGET_FLAGS = -target arm64-apple-ios$(IOS_MIN)-simulator -isysroot $(IOS_SDK) -DHOST_IOS
++IOS_LINK_FLAGS = $(if $(IOS_LD64),--ld-path=$(IOS_LD64) -mlinker-version=950)
+ else
+ $(error PLATFORM is "$(PLATFORM)": it can be macos, ios or ios-simulator)
+ endif
+diff --git a/tools/make_ios_app.py b/tools/make_ios_app.py
+index dcbeac1..c2fb979 100644
+--- a/tools/make_ios_app.py
++++ b/tools/make_ios_app.py
+@@ -135,6 +135,10 @@ def entitlements_from_profile(profile, work):
+ 
+ 
+ def sign(path, identity, entitlements=None):
++    # Linux cross-builds package unsigned apps for LiveContainer; macOS keeps
++    # the upstream ad-hoc/device signing behavior.
++    if shutil.which("codesign") is None:
++        return
+     command = ["codesign", "--force", "--sign", identity or "-"]
+     if entitlements:
+         command += ["--entitlements", entitlements]
+@@ -160,6 +164,7 @@ def main():
+     parser.add_argument("--sign")
+     parser.add_argument("--profile")
+     parser.add_argument("--entitlements")
++    parser.add_argument("--icon-dir", help="pre-generated iOS AppIcon PNGs (Linux packaging without actool)")
+     options = parser.parse_args()
+ 
+     app = options.app.rstrip("/")
+@@ -186,6 +191,21 @@ def main():
+         if options.icon or options.icon_from_exe:
+             info.update(add_icon(app, options.icon, options.icon_from_exe, options.platform, options.min_ios))
+         plistlib.dump(info, f, fmt=plistlib.FMT_BINARY)
++    if options.icon_dir:
++        icon_dir = os.path.abspath(options.icon_dir)
++        if not os.path.isdir(icon_dir):
++            raise SystemExit(f"icon directory not found: {icon_dir}")
++        icon_names = []
++        for icon in sorted(os.listdir(icon_dir)):
++            if icon.endswith(".png"):
++                shutil.copy2(os.path.join(icon_dir, icon), os.path.join(app, icon))
++                icon_names.append(os.path.splitext(icon)[0])
++        if icon_names:
++            info = plistlib.load(open(os.path.join(app, "Info.plist"), "rb"))
++            info["CFBundleIcons"] = {"CFBundlePrimaryIcon": {"CFBundleIconFiles": icon_names,
++                                                              "CFBundleIconName": "AppIcon"}}
++            with open(os.path.join(app, "Info.plist"), "wb") as f:
++                plistlib.dump(info, f, fmt=plistlib.FMT_BINARY)
+     if options.profile:
+         shutil.copy2(options.profile, os.path.join(app, "embedded.mobileprovision"))
+ 
+@@ -200,8 +220,11 @@ def main():
+ 
+     print("built", app)
+     if options.platform == "ios" and not options.sign:
+-        print("note: signed ad hoc, which no device accepts: pass IOS_SIGN and IOS_PROFILE to make (docs/ios.md), "
+-              "or sign the app with your own tools")
++        if shutil.which("codesign"):
++            print("note: signed ad hoc, which no device accepts: pass IOS_SIGN and IOS_PROFILE to make (docs/ios.md), "
++                  "or sign the app with your own tools")
++        else:
++            print("note: unsigned iOS bundle (no codesign on this host); install through LiveContainer on device")
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/win64/runtime/msvcp.c b/win64/runtime/msvcp.c
+index 31f21e7..8a22cdc 100644
+--- a/win64/runtime/msvcp.c
++++ b/win64/runtime/msvcp.c
+@@ -1742,6 +1742,9 @@ CP(_precision_ios_base_std__QEAA_J_J_Z) {
+ // here before it binds a slot). std::cout and std::cerr are streams over the base stream buffer, which takes nothing:
+ // what the game prints there is dropped. locale::id objects and std::_Raise_handler are words the game reads.
+ uint64_t rt_data_import(const char *name) {
++    uint64_t msvcr = rt_msvcr_data_import(name);
++    if (msvcr)
++        return msvcr;
+     static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+     static struct {
+         uint8_t ostream[0x68];
+diff --git a/win64/runtime/msvcr.c b/win64/runtime/msvcr.c
+new file mode 100644
+index 0000000..86bf285
+--- /dev/null
++++ b/win64/runtime/msvcr.c
+@@ -0,0 +1,444 @@
++// MSVCR100.dll compatibility for games linked against the pre-UCRT MSVC runtime.
++// Each handler forwards to the equivalent UCRT/vcruntime implementation.
++#include "rt.h"
++
++extern void I_vcruntime140_dll__CxxThrowException(CPU *);
++void I_msvcr100_dll__CxxThrowException(CPU *c) { I_vcruntime140_dll__CxxThrowException(c); }
++extern void I_vcruntime140_dll___C_specific_handler(CPU *);
++void I_msvcr100_dll___C_specific_handler(CPU *c) { I_vcruntime140_dll___C_specific_handler(c); }
++extern void I_vcruntime140_dll___CxxFrameHandler3(CPU *);
++void I_msvcr100_dll___CxxFrameHandler3(CPU *c) { I_vcruntime140_dll___CxxFrameHandler3(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll___setusermatherr(CPU *);
++void I_msvcr100_dll___setusermatherr(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll___setusermatherr(c); }
++extern void I_api_ms_win_crt_heap_l1_1_0_dll__aligned_free(CPU *);
++void I_msvcr100_dll__aligned_free(CPU *c) { I_api_ms_win_crt_heap_l1_1_0_dll__aligned_free(c); }
++extern void I_api_ms_win_crt_heap_l1_1_0_dll__aligned_malloc(CPU *);
++void I_msvcr100_dll__aligned_malloc(CPU *c) { I_api_ms_win_crt_heap_l1_1_0_dll__aligned_malloc(c); }
++extern void I_api_ms_win_crt_convert_l1_1_0_dll__atoi64(CPU *);
++void I_msvcr100_dll__atoi64(CPU *c) { I_api_ms_win_crt_convert_l1_1_0_dll__atoi64(c); }
++extern void I_api_ms_win_crt_runtime_l1_1_0_dll__beginthreadex(CPU *);
++void I_msvcr100_dll__beginthreadex(CPU *c) { I_api_ms_win_crt_runtime_l1_1_0_dll__beginthreadex(c); }
++extern void I_api_ms_win_crt_runtime_l1_1_0_dll__cexit(CPU *);
++void I_msvcr100_dll__cexit(CPU *c) { I_api_ms_win_crt_runtime_l1_1_0_dll__cexit(c); }
++extern void I_api_ms_win_crt_locale_l1_1_0_dll__configthreadlocale(CPU *);
++void I_msvcr100_dll__configthreadlocale(CPU *c) { I_api_ms_win_crt_locale_l1_1_0_dll__configthreadlocale(c); }
++extern void I_api_ms_win_crt_time_l1_1_0_dll__difftime64(CPU *);
++void I_msvcr100_dll__difftime64(CPU *c) { I_api_ms_win_crt_time_l1_1_0_dll__difftime64(c); }
++extern void I_api_ms_win_crt_runtime_l1_1_0_dll__endthreadex(CPU *);
++void I_msvcr100_dll__endthreadex(CPU *c) { I_api_ms_win_crt_runtime_l1_1_0_dll__endthreadex(c); }
++extern void I_api_ms_win_crt_runtime_l1_1_0_dll__errno(CPU *);
++void I_msvcr100_dll__errno(CPU *c) { I_api_ms_win_crt_runtime_l1_1_0_dll__errno(c); }
++extern void I_api_ms_win_crt_runtime_l1_1_0_dll__exit(CPU *);
++void I_msvcr100_dll__exit(CPU *c) { I_api_ms_win_crt_runtime_l1_1_0_dll__exit(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll__fdopen(CPU *);
++void I_msvcr100_dll__fdopen(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll__fdopen(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll__fileno(CPU *);
++void I_msvcr100_dll__fileno(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll__fileno(c); }
++extern void I_api_ms_win_crt_filesystem_l1_1_0_dll__findclose(CPU *);
++void I_msvcr100_dll__findclose(CPU *c) { I_api_ms_win_crt_filesystem_l1_1_0_dll__findclose(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll__finite(CPU *);
++void I_msvcr100_dll__finite(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll__finite(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll__fseeki64(CPU *);
++void I_msvcr100_dll__fseeki64(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll__fseeki64(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll__ftelli64(CPU *);
++void I_msvcr100_dll__ftelli64(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll__ftelli64(c); }
++extern void I_api_ms_win_crt_time_l1_1_0_dll__ftime64(CPU *);
++void I_msvcr100_dll__ftime64(CPU *c) { I_api_ms_win_crt_time_l1_1_0_dll__ftime64(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll__get_osfhandle(CPU *);
++void I_msvcr100_dll__get_osfhandle(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll__get_osfhandle(c); }
++extern void I_api_ms_win_crt_time_l1_1_0_dll__gmtime64(CPU *);
++void I_msvcr100_dll__gmtime64(CPU *c) { I_api_ms_win_crt_time_l1_1_0_dll__gmtime64(c); }
++extern void I_api_ms_win_crt_time_l1_1_0_dll__gmtime64_s(CPU *);
++void I_msvcr100_dll__gmtime64_s(CPU *c) { I_api_ms_win_crt_time_l1_1_0_dll__gmtime64_s(c); }
++extern void I_api_ms_win_crt_runtime_l1_1_0_dll__initterm(CPU *);
++void I_msvcr100_dll__initterm(CPU *c) { I_api_ms_win_crt_runtime_l1_1_0_dll__initterm(c); }
++extern void I_api_ms_win_crt_runtime_l1_1_0_dll__initterm_e(CPU *);
++void I_msvcr100_dll__initterm_e(CPU *c) { I_api_ms_win_crt_runtime_l1_1_0_dll__initterm_e(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll__isnan(CPU *);
++void I_msvcr100_dll__isnan(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll__isnan(c); }
++extern void I_api_ms_win_crt_time_l1_1_0_dll__localtime64(CPU *);
++void I_msvcr100_dll__localtime64(CPU *c) { I_api_ms_win_crt_time_l1_1_0_dll__localtime64(c); }
++extern void I_api_ms_win_crt_time_l1_1_0_dll__mktime64(CPU *);
++void I_msvcr100_dll__mktime64(CPU *c) { I_api_ms_win_crt_time_l1_1_0_dll__mktime64(c); }
++extern void I_api_ms_win_crt_heap_l1_1_0_dll__msize(CPU *);
++void I_msvcr100_dll__msize(CPU *c) { I_api_ms_win_crt_heap_l1_1_0_dll__msize(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll__open_osfhandle(CPU *);
++void I_msvcr100_dll__open_osfhandle(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll__open_osfhandle(c); }
++extern void I_vcruntime140_dll__purecall(CPU *);
++void I_msvcr100_dll__purecall(CPU *c) { I_vcruntime140_dll__purecall(c); }
++extern void I_api_ms_win_crt_filesystem_l1_1_0_dll__splitpath(CPU *);
++void I_msvcr100_dll__splitpath(CPU *c) { I_api_ms_win_crt_filesystem_l1_1_0_dll__splitpath(c); }
++extern void I_api_ms_win_crt_filesystem_l1_1_0_dll__stat64i32(CPU *);
++void I_msvcr100_dll__stat64i32(CPU *c) { I_api_ms_win_crt_filesystem_l1_1_0_dll__stat64i32(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll__stricmp(CPU *);
++void I_msvcr100_dll__stricmp(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll__stricmp(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll__strlwr(CPU *);
++void I_msvcr100_dll__strlwr(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll__strlwr(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll__strnicmp(CPU *);
++void I_msvcr100_dll__strnicmp(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll__strnicmp(c); }
++extern void I_api_ms_win_crt_convert_l1_1_0_dll__strtoi64(CPU *);
++void I_msvcr100_dll__strtoi64(CPU *c) { I_api_ms_win_crt_convert_l1_1_0_dll__strtoi64(c); }
++extern void I_api_ms_win_crt_convert_l1_1_0_dll__strtoui64(CPU *);
++void I_msvcr100_dll__strtoui64(CPU *c) { I_api_ms_win_crt_convert_l1_1_0_dll__strtoui64(c); }
++extern void I_api_ms_win_crt_time_l1_1_0_dll__time64(CPU *);
++void I_msvcr100_dll__time64(CPU *c) { I_api_ms_win_crt_time_l1_1_0_dll__time64(c); }
++extern void I_api_ms_win_crt_runtime_l1_1_0_dll__wassert(CPU *);
++void I_msvcr100_dll__wassert(CPU *c) { I_api_ms_win_crt_runtime_l1_1_0_dll__wassert(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll__wcsicmp(CPU *);
++void I_msvcr100_dll__wcsicmp(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll__wcsicmp(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll__wfopen(CPU *);
++void I_msvcr100_dll__wfopen(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll__wfopen(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll__wfopen_s(CPU *);
++void I_msvcr100_dll__wfopen_s(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll__wfopen_s(c); }
++extern void I_api_ms_win_crt_runtime_l1_1_0_dll_abort(CPU *);
++void I_msvcr100_dll_abort(CPU *c) { I_api_ms_win_crt_runtime_l1_1_0_dll_abort(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_acos(CPU *);
++void I_msvcr100_dll_acos(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_acos(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_acosf(CPU *);
++void I_msvcr100_dll_acosf(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_acosf(c); }
++extern void I_api_ms_win_crt_time_l1_1_0_dll_asctime(CPU *);
++void I_msvcr100_dll_asctime(CPU *c) { I_api_ms_win_crt_time_l1_1_0_dll_asctime(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_asin(CPU *);
++void I_msvcr100_dll_asin(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_asin(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_asinf(CPU *);
++void I_msvcr100_dll_asinf(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_asinf(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_atan(CPU *);
++void I_msvcr100_dll_atan(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_atan(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_atan2(CPU *);
++void I_msvcr100_dll_atan2(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_atan2(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_atan2f(CPU *);
++void I_msvcr100_dll_atan2f(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_atan2f(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_atanf(CPU *);
++void I_msvcr100_dll_atanf(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_atanf(c); }
++extern void I_api_ms_win_crt_convert_l1_1_0_dll_atof(CPU *);
++void I_msvcr100_dll_atof(CPU *c) { I_api_ms_win_crt_convert_l1_1_0_dll_atof(c); }
++extern void I_api_ms_win_crt_convert_l1_1_0_dll_atoi(CPU *);
++void I_msvcr100_dll_atoi(CPU *c) { I_api_ms_win_crt_convert_l1_1_0_dll_atoi(c); }
++extern void I_api_ms_win_crt_convert_l1_1_0_dll_atol(CPU *);
++void I_msvcr100_dll_atol(CPU *c) { I_api_ms_win_crt_convert_l1_1_0_dll_atol(c); }
++extern void I_api_ms_win_crt_heap_l1_1_0_dll_calloc(CPU *);
++void I_msvcr100_dll_calloc(CPU *c) { I_api_ms_win_crt_heap_l1_1_0_dll_calloc(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_ceil(CPU *);
++void I_msvcr100_dll_ceil(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_ceil(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_clearerr(CPU *);
++void I_msvcr100_dll_clearerr(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_clearerr(c); }
++extern void I_api_ms_win_crt_time_l1_1_0_dll_clock(CPU *);
++void I_msvcr100_dll_clock(CPU *c) { I_api_ms_win_crt_time_l1_1_0_dll_clock(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_cos(CPU *);
++void I_msvcr100_dll_cos(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_cos(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_cosf(CPU *);
++void I_msvcr100_dll_cosf(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_cosf(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_cosh(CPU *);
++void I_msvcr100_dll_cosh(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_cosh(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_coshf(CPU *);
++void I_msvcr100_dll_coshf(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_coshf(c); }
++extern void I_api_ms_win_crt_runtime_l1_1_0_dll_exit(CPU *);
++void I_msvcr100_dll_exit(CPU *c) { I_api_ms_win_crt_runtime_l1_1_0_dll_exit(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_exp(CPU *);
++void I_msvcr100_dll_exp(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_exp(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_expf(CPU *);
++void I_msvcr100_dll_expf(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_expf(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_fclose(CPU *);
++void I_msvcr100_dll_fclose(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_fclose(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_feof(CPU *);
++void I_msvcr100_dll_feof(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_feof(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_ferror(CPU *);
++void I_msvcr100_dll_ferror(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_ferror(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_fflush(CPU *);
++void I_msvcr100_dll_fflush(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_fflush(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_fgetc(CPU *);
++void I_msvcr100_dll_fgetc(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_fgetc(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_fgets(CPU *);
++void I_msvcr100_dll_fgets(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_fgets(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_floor(CPU *);
++void I_msvcr100_dll_floor(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_floor(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_fmod(CPU *);
++void I_msvcr100_dll_fmod(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_fmod(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_fmodf(CPU *);
++void I_msvcr100_dll_fmodf(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_fmodf(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_fopen(CPU *);
++void I_msvcr100_dll_fopen(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_fopen(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_fputc(CPU *);
++void I_msvcr100_dll_fputc(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_fputc(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_fputs(CPU *);
++void I_msvcr100_dll_fputs(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_fputs(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_fread(CPU *);
++void I_msvcr100_dll_fread(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_fread(c); }
++extern void I_api_ms_win_crt_heap_l1_1_0_dll_free(CPU *);
++void I_msvcr100_dll_free(CPU *c) { I_api_ms_win_crt_heap_l1_1_0_dll_free(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_frexp(CPU *);
++void I_msvcr100_dll_frexp(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_frexp(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_fseek(CPU *);
++void I_msvcr100_dll_fseek(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_fseek(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_ftell(CPU *);
++void I_msvcr100_dll_ftell(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_ftell(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_fwrite(CPU *);
++void I_msvcr100_dll_fwrite(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_fwrite(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_getc(CPU *);
++void I_msvcr100_dll_getc(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_getc(c); }
++extern void I_api_ms_win_crt_environment_l1_1_0_dll_getenv(CPU *);
++void I_msvcr100_dll_getenv(CPU *c) { I_api_ms_win_crt_environment_l1_1_0_dll_getenv(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_isalnum(CPU *);
++void I_msvcr100_dll_isalnum(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_isalnum(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_isalpha(CPU *);
++void I_msvcr100_dll_isalpha(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_isalpha(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_iscntrl(CPU *);
++void I_msvcr100_dll_iscntrl(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_iscntrl(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_isdigit(CPU *);
++void I_msvcr100_dll_isdigit(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_isdigit(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_islower(CPU *);
++void I_msvcr100_dll_islower(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_islower(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_ispunct(CPU *);
++void I_msvcr100_dll_ispunct(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_ispunct(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_isspace(CPU *);
++void I_msvcr100_dll_isspace(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_isspace(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_isupper(CPU *);
++void I_msvcr100_dll_isupper(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_isupper(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_isxdigit(CPU *);
++void I_msvcr100_dll_isxdigit(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_isxdigit(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_ldexp(CPU *);
++void I_msvcr100_dll_ldexp(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_ldexp(c); }
++extern void I_api_ms_win_crt_locale_l1_1_0_dll_localeconv(CPU *);
++void I_msvcr100_dll_localeconv(CPU *c) { I_api_ms_win_crt_locale_l1_1_0_dll_localeconv(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_log(CPU *);
++void I_msvcr100_dll_log(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_log(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_log10f(CPU *);
++void I_msvcr100_dll_log10f(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_log10f(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_logf(CPU *);
++void I_msvcr100_dll_logf(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_logf(c); }
++extern void I_vcruntime140_dll_longjmp(CPU *);
++void I_msvcr100_dll_longjmp(CPU *c) { I_vcruntime140_dll_longjmp(c); }
++extern void I_api_ms_win_crt_heap_l1_1_0_dll_malloc(CPU *);
++void I_msvcr100_dll_malloc(CPU *c) { I_api_ms_win_crt_heap_l1_1_0_dll_malloc(c); }
++extern void I_api_ms_win_crt_convert_l1_1_0_dll_mbstowcs(CPU *);
++void I_msvcr100_dll_mbstowcs(CPU *c) { I_api_ms_win_crt_convert_l1_1_0_dll_mbstowcs(c); }
++extern void I_api_ms_win_crt_convert_l1_1_0_dll_mbstowcs_s(CPU *);
++void I_msvcr100_dll_mbstowcs_s(CPU *c) { I_api_ms_win_crt_convert_l1_1_0_dll_mbstowcs_s(c); }
++extern void I_vcruntime140_dll_memchr(CPU *);
++void I_msvcr100_dll_memchr(CPU *c) { I_vcruntime140_dll_memchr(c); }
++extern void I_vcruntime140_dll_memcmp(CPU *);
++void I_msvcr100_dll_memcmp(CPU *c) { I_vcruntime140_dll_memcmp(c); }
++extern void I_vcruntime140_dll_memcpy(CPU *);
++void I_msvcr100_dll_memcpy(CPU *c) { I_vcruntime140_dll_memcpy(c); }
++extern void I_vcruntime140_dll_memmove(CPU *);
++void I_msvcr100_dll_memmove(CPU *c) { I_vcruntime140_dll_memmove(c); }
++extern void I_vcruntime140_dll_memset(CPU *);
++void I_msvcr100_dll_memset(CPU *c) { I_vcruntime140_dll_memset(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_modf(CPU *);
++void I_msvcr100_dll_modf(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_modf(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_pow(CPU *);
++void I_msvcr100_dll_pow(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_pow(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_powf(CPU *);
++void I_msvcr100_dll_powf(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_powf(c); }
++extern void I_api_ms_win_crt_utility_l1_1_0_dll_qsort(CPU *);
++void I_msvcr100_dll_qsort(CPU *c) { I_api_ms_win_crt_utility_l1_1_0_dll_qsort(c); }
++extern void I_api_ms_win_crt_runtime_l1_1_0_dll_raise(CPU *);
++void I_msvcr100_dll_raise(CPU *c) { I_api_ms_win_crt_runtime_l1_1_0_dll_raise(c); }
++extern void I_api_ms_win_crt_utility_l1_1_0_dll_rand(CPU *);
++void I_msvcr100_dll_rand(CPU *c) { I_api_ms_win_crt_utility_l1_1_0_dll_rand(c); }
++extern void I_api_ms_win_crt_heap_l1_1_0_dll_realloc(CPU *);
++void I_msvcr100_dll_realloc(CPU *c) { I_api_ms_win_crt_heap_l1_1_0_dll_realloc(c); }
++extern void I_api_ms_win_crt_filesystem_l1_1_0_dll_remove(CPU *);
++void I_msvcr100_dll_remove(CPU *c) { I_api_ms_win_crt_filesystem_l1_1_0_dll_remove(c); }
++extern void I_api_ms_win_crt_filesystem_l1_1_0_dll_rename(CPU *);
++void I_msvcr100_dll_rename(CPU *c) { I_api_ms_win_crt_filesystem_l1_1_0_dll_rename(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_rewind(CPU *);
++void I_msvcr100_dll_rewind(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_rewind(c); }
++extern void I_api_ms_win_crt_locale_l1_1_0_dll_setlocale(CPU *);
++void I_msvcr100_dll_setlocale(CPU *c) { I_api_ms_win_crt_locale_l1_1_0_dll_setlocale(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_setvbuf(CPU *);
++void I_msvcr100_dll_setvbuf(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_setvbuf(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_sin(CPU *);
++void I_msvcr100_dll_sin(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_sin(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_sinf(CPU *);
++void I_msvcr100_dll_sinf(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_sinf(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_sinh(CPU *);
++void I_msvcr100_dll_sinh(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_sinh(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_sinhf(CPU *);
++void I_msvcr100_dll_sinhf(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_sinhf(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_sqrt(CPU *);
++void I_msvcr100_dll_sqrt(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_sqrt(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_sqrtf(CPU *);
++void I_msvcr100_dll_sqrtf(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_sqrtf(c); }
++extern void I_api_ms_win_crt_utility_l1_1_0_dll_srand(CPU *);
++void I_msvcr100_dll_srand(CPU *c) { I_api_ms_win_crt_utility_l1_1_0_dll_srand(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_strcat_s(CPU *);
++void I_msvcr100_dll_strcat_s(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_strcat_s(c); }
++extern void I_vcruntime140_dll_strchr(CPU *);
++void I_msvcr100_dll_strchr(CPU *c) { I_vcruntime140_dll_strchr(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_strcmp(CPU *);
++void I_msvcr100_dll_strcmp(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_strcmp(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_strcpy_s(CPU *);
++void I_msvcr100_dll_strcpy_s(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_strcpy_s(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_strcspn(CPU *);
++void I_msvcr100_dll_strcspn(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_strcspn(c); }
++extern void I_api_ms_win_crt_runtime_l1_1_0_dll_strerror(CPU *);
++void I_msvcr100_dll_strerror(CPU *c) { I_api_ms_win_crt_runtime_l1_1_0_dll_strerror(c); }
++extern void I_api_ms_win_crt_time_l1_1_0_dll_strftime(CPU *);
++void I_msvcr100_dll_strftime(CPU *c) { I_api_ms_win_crt_time_l1_1_0_dll_strftime(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_strlen(CPU *);
++void I_msvcr100_dll_strlen(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_strlen(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_strncat(CPU *);
++void I_msvcr100_dll_strncat(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_strncat(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_strncat_s(CPU *);
++void I_msvcr100_dll_strncat_s(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_strncat_s(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_strncmp(CPU *);
++void I_msvcr100_dll_strncmp(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_strncmp(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_strncpy(CPU *);
++void I_msvcr100_dll_strncpy(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_strncpy(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_strncpy_s(CPU *);
++void I_msvcr100_dll_strncpy_s(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_strncpy_s(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_strpbrk(CPU *);
++void I_msvcr100_dll_strpbrk(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_strpbrk(c); }
++extern void I_vcruntime140_dll_strrchr(CPU *);
++void I_msvcr100_dll_strrchr(CPU *c) { I_vcruntime140_dll_strrchr(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_strspn(CPU *);
++void I_msvcr100_dll_strspn(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_strspn(c); }
++extern void I_vcruntime140_dll_strstr(CPU *);
++void I_msvcr100_dll_strstr(CPU *c) { I_vcruntime140_dll_strstr(c); }
++extern void I_api_ms_win_crt_convert_l1_1_0_dll_strtod(CPU *);
++void I_msvcr100_dll_strtod(CPU *c) { I_api_ms_win_crt_convert_l1_1_0_dll_strtod(c); }
++extern void I_api_ms_win_crt_convert_l1_1_0_dll_strtol(CPU *);
++void I_msvcr100_dll_strtol(CPU *c) { I_api_ms_win_crt_convert_l1_1_0_dll_strtol(c); }
++extern void I_api_ms_win_crt_convert_l1_1_0_dll_strtoul(CPU *);
++void I_msvcr100_dll_strtoul(CPU *c) { I_api_ms_win_crt_convert_l1_1_0_dll_strtoul(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_tan(CPU *);
++void I_msvcr100_dll_tan(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_tan(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_tanf(CPU *);
++void I_msvcr100_dll_tanf(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_tanf(c); }
++extern void I_api_ms_win_crt_math_l1_1_0_dll_tanhf(CPU *);
++void I_msvcr100_dll_tanhf(CPU *c) { I_api_ms_win_crt_math_l1_1_0_dll_tanhf(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_tolower(CPU *);
++void I_msvcr100_dll_tolower(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_tolower(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_toupper(CPU *);
++void I_msvcr100_dll_toupper(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_toupper(c); }
++extern void I_api_ms_win_crt_stdio_l1_1_0_dll_ungetc(CPU *);
++void I_msvcr100_dll_ungetc(CPU *c) { I_api_ms_win_crt_stdio_l1_1_0_dll_ungetc(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_wcscat_s(CPU *);
++void I_msvcr100_dll_wcscat_s(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_wcscat_s(c); }
++extern void I_vcruntime140_dll_wcschr(CPU *);
++void I_msvcr100_dll_wcschr(CPU *c) { I_vcruntime140_dll_wcschr(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_wcscpy_s(CPU *);
++void I_msvcr100_dll_wcscpy_s(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_wcscpy_s(c); }
++extern void I_api_ms_win_crt_string_l1_1_0_dll_wcsncpy_s(CPU *);
++void I_msvcr100_dll_wcsncpy_s(CPU *c) { I_api_ms_win_crt_string_l1_1_0_dll_wcsncpy_s(c); }
++extern void I_vcruntime140_dll_wcsstr(CPU *);
++void I_msvcr100_dll_wcsstr(CPU *c) { I_vcruntime140_dll_wcsstr(c); }
++extern void I_api_ms_win_crt_convert_l1_1_0_dll_wcstod(CPU *);
++void I_msvcr100_dll_wcstod(CPU *c) { I_api_ms_win_crt_convert_l1_1_0_dll_wcstod(c); }
++extern void I_api_ms_win_crt_convert_l1_1_0_dll_wcstol(CPU *);
++void I_msvcr100_dll_wcstol(CPU *c) { I_api_ms_win_crt_convert_l1_1_0_dll_wcstol(c); }
++extern void I_api_ms_win_crt_convert_l1_1_0_dll_wcstombs(CPU *);
++void I_msvcr100_dll_wcstombs(CPU *c) { I_api_ms_win_crt_convert_l1_1_0_dll_wcstombs(c); }
++extern void I_api_ms_win_crt_convert_l1_1_0_dll_wcstoul(CPU *);
++void I_msvcr100_dll_wcstoul(CPU *c) { I_api_ms_win_crt_convert_l1_1_0_dll_wcstoul(c); }
++
++// Starting with MSVC 2015 the CRT is the UCRT (ucrtbase.dll); MSVCR100 keeps its own data imports
++// and a few startup entry points that differ from the UCRT's.
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++#include "ucrt.h"
++
++static int msvcr_fmode = 0x4000;
++static int msvcr_commode = 0;
++static uint64_t msvcr_acmdln;
++static uint64_t msvcr_wcmdln;
++static double msvcr_huge = 0.0;
++
++uint64_t rt_msvcr_data_import(const char *name) {
++    if (strncmp(name, "msvcr100.dll!", 13))
++        return 0;
++    const char *symbol = name + 13;
++    if (!strcmp(symbol, "_fmode"))
++        return G(&msvcr_fmode);
++    if (!strcmp(symbol, "_commode"))
++        return G(&msvcr_commode);
++    if (!strcmp(symbol, "_acmdln")) {
++        if (!msvcr_acmdln) {
++            CPU cpu;
++            memset(&cpu, 0, sizeof cpu);
++            I_kernel32_dll_GetCommandLineA(&cpu);
++            msvcr_acmdln = cpu.rax;
++        }
++        return G(&msvcr_acmdln);
++    }
++    if (!strcmp(symbol, "_wcmdln")) {
++        if (!msvcr_wcmdln)
++            msvcr_wcmdln = 0;
++        return G(&msvcr_wcmdln);
++    }
++    if (!strcmp(symbol, "_HUGE"))
++        return G(&msvcr_huge);
++    return 0;
++}
++
++void I_msvcr100_dll___set_app_type(CPU *c) {
++    (void)c;
++}
++void I_msvcr100_dll___crt_debugger_hook(CPU *c) {
++    (void)c;
++}
++void I_msvcr100_dll__amsg_exit(CPU *c) {
++    rt_log("[msvcr100] _amsg_exit(%u)\n", (unsigned)rd32(c->rsp));
++    abort();
++}
++void I_msvcr100_dll__lock(CPU *c) {
++    (void)c;
++}
++void I_msvcr100_dll__unlock(CPU *c) {
++    (void)c;
++}
++void I_msvcr100_dll__clearfp(CPU *c) {
++    (void)c;
++    RET(0);
++}
++void I_msvcr100_dll__flushall(CPU *c) {
++    fflush(NULL);
++    RET(0);
++}
++void I_msvcr100_dll___iob_func(CPU *c) {
++    RET(ucrt_std_iob_guest());
++}
++
++// __getmainargs(*argc, ***argv, ***env, int doWildCard, void *startinfo)
++void I_msvcr100_dll___getmainargs(CPU *c) {
++    uint64_t argc_out = A0, argv_out = A1, env_out = A2;
++    CPU cpu;
++    memset(&cpu, 0, sizeof cpu);
++    I_kernel32_dll_GetCommandLineA(&cpu);
++    const char *command = cpu.rax ? PTR(cpu.rax) : "";
++    char *copy = strdup(command);
++    char **args = NULL;
++    int argc = 0;
++    for (char *p = copy; p && *p;) {
++        while (*p == ' ' || *p == '\t')
++            p++;
++        if (!*p)
++            break;
++        char *start = p;
++        char *out = p;
++        char quote = 0;
++        while (*p) {
++            if (*p == '"' ) { quote = !quote; p++; continue; }
++            if (!quote && (*p == ' ' || *p == '\t')) break;
++            *out++ = *p++;
++        }
++        char saved = *p;
++        *out = 0;
++        p = saved ? p + 1 : p;
++        args = realloc(args, sizeof(char *) * (argc + 2));
++        args[argc] = start;
++        argc++;
++    }
++    if (!argc) {
++        args = realloc(args, sizeof(char *) * 2);
++        args[argc++] = strdup("Ryse.exe");
++    }
++    args[argc] = NULL;
++    char **env = calloc(1, sizeof(char *));
++    if (argc_out) wr32(argc_out, (uint32_t)argc);
++    if (argv_out) wr64(argv_out, G(args));
++    if (env_out) wr64(env_out, G(env));
++    RET(0);
++}
+diff --git a/win64/runtime/optional/d3d11_dxmt.c b/win64/runtime/optional/d3d11_dxmt.c
+index e2f46de..d500d31 100644
+--- a/win64/runtime/optional/d3d11_dxmt.c
++++ b/win64/runtime/optional/d3d11_dxmt.c
+@@ -332,6 +332,17 @@ static void *open_library(const char *folder, const char *name) {
+     return library;
+ }
+ 
++#ifdef HOST_IOS
++static void open_libraries(void) {
++    host_create_device = D3D11CreateDevice;
++    host_create_device_and_swap_chain = D3D11CreateDeviceAndSwapChain;
++    host_create_factory = CreateDXGIFactory;
++    host_create_factory1 = CreateDXGIFactory1;
++    host_create_factory2 = CreateDXGIFactory2;
++    rt_unknown_call = call_known_function;
++    rt_log("[d3d11] Direct3D 11 on DXMT, statically linked\n");
++}
++#else
+ static void open_libraries(void) {
+     char folder[PATH_MAX];
+     if (!find_dxmt_folder(folder, sizeof folder)) {
+@@ -352,6 +363,7 @@ static void open_libraries(void) {
+     rt_unknown_call = call_known_function;
+     rt_log("[d3d11] Direct3D 11 on DXMT, from %s\n", folder);
+ }
++#endif
+ 
+ // ---------------- the game's window ----------------
+ // A swap chain presents to a window. DXMT was written for Wine, and gets a window's Metal layer from Wine's Mac
+diff --git a/win64/runtime/rt.h b/win64/runtime/rt.h
+index e948552..16c5d02 100644
+--- a/win64/runtime/rt.h
++++ b/win64/runtime/rt.h
+@@ -72,6 +72,7 @@ void rt_register_module_tls(const GModule *m, uint64_t start, uint64_t end, uint
+ void rt_module_tls_attach(const GModule *m);
+ // msvcp.c: the address of an object imported as data ("dll!name"), or 0 for a function
+ uint64_t rt_data_import(const char *name);
++uint64_t rt_msvcr_data_import(const char *name);
+ // rt.c: the Windows folder the exe is in (win_dir, or a folder below it)
+ const char *rt_exe_win_dir(void);
+ // rt.c: $RT_MODULE_DIR/<name>.dll, else win mapped to the host
+diff --git a/win64/runtime/ucrt.h b/win64/runtime/ucrt.h
+index 455a6c6..e8d3519 100644
+--- a/win64/runtime/ucrt.h
++++ b/win64/runtime/ucrt.h
+@@ -7,6 +7,7 @@ void ucrt_set_errno(int error);
+ int ucrt_errno_from_host(int host_errno);
+ void I_kernel32_dll_GetCommandLineA(CPU *c);
+ void I_kernel32_dll_GetCurrentDirectoryA(CPU *c);
++uint64_t ucrt_std_iob_guest(void);
+ 
+ // Microsoft-format printf over a guest format string and a Win64 va_list (a guest pointer to 8-byte slots).
+ // wide: the format and the output are UTF-16; options: the UCRT's _CRT_INTERNAL_PRINTF_* options word.
+diff --git a/win64/runtime/ucrt_stdio.c b/win64/runtime/ucrt_stdio.c
+index d88480d..e8ae8e7 100644
+--- a/win64/runtime/ucrt_stdio.c
++++ b/win64/runtime/ucrt_stdio.c
+@@ -555,6 +555,7 @@ typedef struct {
+     FILE *host_file;
+     int text;   // text mode: fgets drops the CR of a CR LF
+     int std;   // 1 stdin, 2 stdout, 3 stderr; 0 for a file the game opened
++    uint64_t reserved;   // keeps GFile at MSVC's FILE (_iobuf) stride of 48 bytes for __iob_func
+ } GFile;
+ static GFile g_std[3] = { { 0, GFILE_MAGIC, 0, NULL, 1, 1 },
+                           { 0, GFILE_MAGIC, 1, NULL, 1, 2 },
+@@ -578,6 +579,9 @@ static void std_write(GFile *gfile, const char *text, size_t length) {
+ API(stdio, __acrt_iob_func) {
+     RET(A0 < 3 ? G(&g_std[A0]) : 0);
+ }
++uint64_t ucrt_std_iob_guest(void) {
++    return G(&g_std[0]);
++}
+ // a Microsoft fopen mode ("rb", "wt", "a+, ccs=UTF-8", "rN"...) as a host one
+ static void host_mode(const char *mode, char *out, int *text) {
+     int length = 0;
 diff --git a/win64/win64.mk b/win64/win64.mk
-index 32d85f3..a1da6a5 100644
+index 32d85f3..3ebdbe2 100644
 --- a/win64/win64.mk
 +++ b/win64/win64.mk
 @@ -16,7 +16,15 @@
@@ -19,7 +777,7 @@ index 32d85f3..a1da6a5 100644
  PYTHON    ?= python3
  ARCH      ?= -arch arm64
  MACOS_MIN ?= 26.0
-@@ -106,7 +114,7 @@ $(BUILD)/$(GEN_DIR)/%.o: $(GEN_DIR)/%.c $(W64)/runtime/cpu.h $(W64)/runtime/tabl
+@@ -106,12 +114,12 @@ $(BUILD)/$(GEN_DIR)/%.o: $(GEN_DIR)/%.c $(W64)/runtime/cpu.h $(W64)/runtime/tabl
  	@mkdir -p $(dir $@)
  	$(CC) $(GEN_CFLAGS) -c $< -o $@
  $(BUILD)/libgame.a: $(GEN_OBJ)
@@ -28,6 +786,12 @@ index 32d85f3..a1da6a5 100644
  
  # ---- runtime ----
  FW_RT_C = rt.c teb.c kernel32.c handles.c files.c vulkan.c display.c window.c bcrypt.c input.c xaudio2.c pdh.c \
+           system.c dinput.c sockets.c wasapi.c fiber.c user32.c steam.c autocloud.c native.c spvfix.c setjmp.c \
+-          xreverb.c ucrt.c ucrt_stdio.c vcruntime.c msvcp.c cxxeh.c schannel.c cocoa.c iocp.c rawinput.c apiset.c \
++          xreverb.c ucrt.c ucrt_stdio.c vcruntime.c msvcr.c msvcp.c cxxeh.c schannel.c cocoa.c iocp.c rawinput.c apiset.c \
+           crypt32.c win32_more.c
+ # OpenSSL (static, Homebrew's openssl@3) for crypt32.c's certificates and Schannel's DTLS; without it they report
+ # "not supported"
 @@ -169,18 +177,26 @@ LDFLAGS ?= $(ARCH) -Wl,-export_dynamic -Wl,-segaddr,__GUEST,0x140000000 -Wl,-seg
             -framework OpenGL -framework IOSurface -framework Security -framework IOKit
  else
