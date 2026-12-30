@@ -68,6 +68,7 @@ def parse_pe(path: Path) -> dict:
     else:
         raise ValueError(f"{path}: unknown optional header magic 0x{magic:x}")
     entry_rva = _u32(data, optional + 16)
+    size_when_loaded = _u32(data, optional + 56)
     num_rva = _u32(data, num_rva_off)
     num_rva = min(num_rva, (optional + size_of_optional_header - data_dirs_off) // 8)
     data_dirs = []
@@ -162,6 +163,7 @@ def parse_pe(path: Path) -> dict:
         "machine_name": IMAGE_FILE_MACHINE.get(machine, "unknown"),
         "pe32_plus": is_pe32_plus,
         "image_base": f"0x{image_base:x}",
+        "size_when_loaded": size_when_loaded,
         "entry_point": f"0x{entry_rva:x}",
         "entry_section": entry_section,
         "sections": sections,

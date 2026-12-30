@@ -27,3 +27,6 @@ __pycache__/
 *.pyc
 
 .venv/
+
+/game
+orig_*.dll

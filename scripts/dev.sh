@@ -14,6 +14,7 @@ image=${RYSE_DEV_IMAGE:-stateofdecayios-dev}
 container=${RYSE_DEV_CONTAINER:-ryse-ios-dev}
 home_volume=${RYSE_HOME_VOLUME:-sod-ios-home}
 downloads_dir=${RYSE_DOWNLOADS_DIR:-$HOME/Downloads}
+game_dir=${RYSE_GAME_DIR:-$HOME/.steam/debian-installation/steamapps/common/Ryse Son of Rome}
 
 recreate=0
 if [ "${1:-}" = "--recreate" ]; then
@@ -21,7 +22,7 @@ if [ "${1:-}" = "--recreate" ]; then
     shift
 fi
 
-if [ "$recreate" = 1 ] || ! docker image inspect "$image" >/dev/null 2>&1; then
+if ! docker image inspect "$image" >/dev/null 2>&1; then
     echo "Missing image $image; build it from ../StateOfDecayiOS/.devcontainer first." >&2
     exit 1
 fi
@@ -37,6 +38,9 @@ if ! docker container inspect "$container" >/dev/null 2>&1; then
     )
     if [ -d "$downloads_dir" ]; then
         mounts+=(--mount "type=bind,source=$downloads_dir,target=/downloads,readonly")
+    fi
+    if [ -d "$game_dir/Bin64" ]; then
+        mounts+=(--mount "type=bind,source=$game_dir,target=/workspace/game,readonly")
     fi
     if [ -d /dev/bus/usb ]; then
         mounts+=(--mount "type=bind,source=/dev/bus/usb,target=/dev/bus/usb")

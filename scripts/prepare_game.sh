@@ -2,13 +2,17 @@
 # Verify the player's Steam install, unwrap SteamStub, and record the manifest.
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-game_dir=${GAME_DIR:-$root/game}
+default_game="$root/game"
+if [ ! -f "$default_game/Bin64/Ryse.exe" ]; then
+    default_game="$HOME/.steam/debian-installation/steamapps/common/Ryse Son of Rome"
+fi
+game_dir=${GAME_DIR:-$default_game}
 wrapped=${WRAPPED_EXE:-$game_dir/Bin64/Ryse.exe}
 out_dir=${OUT_DIR:-$root/build/orig}
 out=$out_dir/Ryse.exe
 manifest=${MANIFEST:-$root/build/game-manifest.json}
-sha_wrapped=${SHA_WRAPPED:-}
-sha_unwrapped=${SHA_UNWRAPPED:-}
+sha_wrapped=${SHA_WRAPPED:-7e9685d77940dfcdfa0f15529242bf3e2c1bb744b44506720db94c1c4b17a20d}
+sha_unwrapped=${SHA_UNWRAPPED:-a1a08590d662320c7a5fc6bec6e1047b35f9397913c247f368e5db19619c719f}
 
 fail() { echo "prepare_game: $*" >&2; exit 1; }
 
