@@ -1,3 +1,52 @@
+diff --git a/dxmt/dxmt.mk b/dxmt/dxmt.mk
+index d6d66e5..148f43a 100644
+--- a/dxmt/dxmt.mk
++++ b/dxmt/dxmt.mk
+@@ -9,7 +9,7 @@
+ #
+ # DXMT is under the LGPL 2.1 (as FFmpeg is): an app carries its libraries as separate files with their licence,
+ # and the source they were built from is the submodule's commit with the patch here.
+-DXMT_DIR   = $(FW)/third_party/dxmt
++DXMT_DIR   ?= $(FW)/third_party/dxmt
+ DXMT_BUILD = $(BUILD)/dxmt-build
+ DXMT_STAGE = $(BUILD)/dxmt
+ # DXMT's shader converter is built on LLVM 15's bitcode writer and no other version's. Homebrew's llvm@15 isn't kept
+@@ -23,6 +23,30 @@ DXMT_LLVM = $$(cd $(DXMT_LLVM_DIR) && pwd -P)/install
+ # Like the runtime and KosmicKrisp, the libraries target the app's minimum macOS. Meson keeps these from the first
+ # setup: remove $(DXMT_BUILD) after changing MACOS_MIN.
+ DXMT_MIN = -mmacosx-version-min=$(MACOS_MIN)
++ifeq ($(PLATFORM_IS_IOS),1)
++DXMT_IOS_BUILD ?= $(BUILD)/dxmt-ios-build
++DXMT_IOS_LLVM ?= $(CURDIR)/third_party/llvm-ios-install
++DXMT_IOS_HEADERS ?= $(CURDIR)/dxmt-generated-ios
++DXMT_IOS_BUILD_SCRIPT ?= $(DXMT_DIR)/build-ios.sh
++DXMT_LLVM_LICENSE ?= $(CURDIR)/third_party/llvm-project/llvm/LICENSE.TXT
++DXMT_ARCHIVE = $(DXMT_STAGE)/libdxmt_ios.a
++DXMT_LLVM_LIBS = $(shell grep '^/' $(DXMT_STAGE)/link.txt 2>/dev/null)
++DXMT_LINK_FLAGS = -Wl,-force_load,$(DXMT_ARCHIVE) $(DXMT_LLVM_LIBS) -framework MetalFX -lsqlite3 -lobjc -lc++
++dxmt: $(DXMT_ARCHIVE)
++$(DXMT_ARCHIVE): $(DXMT_IOS_BUILD_SCRIPT)
++	@test -f $(DXMT_DIR)/src/winemetal/unix/winemetal_unix.c || { echo "missing DXMT source at $(DXMT_DIR)" >&2; exit 1; }
++	@mkdir -p $(DXMT_STAGE)
++	DXMT_SRC="$(DXMT_DIR)" DXMT_IOS_BUILD="$(DXMT_IOS_BUILD)" LLVM_IOS_INSTALL="$(DXMT_IOS_LLVM)" DXMT_IOS_HEADERS="$(DXMT_IOS_HEADERS)" "$(DXMT_IOS_BUILD_SCRIPT)"
++	cp "$(DXMT_IOS_BUILD)/libdxmt_ios.a" "$(DXMT_ARCHIVE)"
++	cp "$(DXMT_IOS_BUILD)/link.txt" "$(DXMT_STAGE)/link.txt"
++	printf 'dxmt %s\n' "$$(git -c safe.directory='$(DXMT_DIR)' -C '$(DXMT_DIR)' rev-parse HEAD 2>/dev/null || echo unknown)" > "$(DXMT_STAGE)/VERSION"
++	cp "$(DXMT_DIR)/LICENSE" "$(DXMT_STAGE)/LICENSE-dxmt"
++	cat "$(FW)/dxmt/patches/"*.patch > "$(DXMT_STAGE)/PATCHES" 2>/dev/null || true
++	cp "$(DXMT_LLVM_LICENSE)" "$(DXMT_STAGE)/LICENSE-llvm.txt" 2>/dev/null || true
++	printf 'libdxmt_ios.a: DXMT (https://github.com/3Shain/dxmt), LGPL 2.1, see LICENSE-dxmt; built from the commit in VERSION with the patches in PATCHES.\nIt contains parts of LLVM (https://llvm.org), Apache-2.0 with LLVM exceptions, see LICENSE-llvm.txt.\n' > "$(DXMT_STAGE)/THIRD_PARTY.txt"
++$(DXMT_STAGE)/VERSION: $(DXMT_ARCHIVE)
++	@test -f $@
++else
+ dxmt:
+ 	@test -f $(DXMT_DIR)/meson.build || git -C $(FW) submodule update --init third_party/dxmt
+ 	@test -f $(DXMT_DIR)/include/native/directx/d3d11.h || \
+@@ -56,3 +80,4 @@ dxmt:
+ 	printf 'd3d11.dylib, dxgi.dylib, d3d10core.dylib, winemetal.dylib: DXMT (https://github.com/3Shain/dxmt), LGPL 2.1, see LICENSE-dxmt; built from the commit in VERSION with the patches in PATCHES.\nThey contain parts of LLVM (https://llvm.org), Apache-2.0 license with LLVM exceptions, see LICENSE-llvm.txt.\n' > $(DXMT_STAGE)/THIRD_PARTY.txt
+ 	@cat $(DXMT_STAGE)/VERSION
+ .PHONY: dxmt
++endif
 diff --git a/host/ios/touch_controls.m b/host/ios/touch_controls.m
 index a2ce6ac..29080e0 100644
 --- a/host/ios/touch_controls.m
@@ -163,8 +212,38 @@ index dcbeac1..c2fb979 100644
  
  
  if __name__ == "__main__":
+diff --git a/win64/runtime/optional/d3d11_dxmt.c b/win64/runtime/optional/d3d11_dxmt.c
+index e2f46de..d500d31 100644
+--- a/win64/runtime/optional/d3d11_dxmt.c
++++ b/win64/runtime/optional/d3d11_dxmt.c
+@@ -332,6 +332,17 @@ static void *open_library(const char *folder, const char *name) {
+     return library;
+ }
+ 
++#ifdef HOST_IOS
++static void open_libraries(void) {
++    host_create_device = D3D11CreateDevice;
++    host_create_device_and_swap_chain = D3D11CreateDeviceAndSwapChain;
++    host_create_factory = CreateDXGIFactory;
++    host_create_factory1 = CreateDXGIFactory1;
++    host_create_factory2 = CreateDXGIFactory2;
++    rt_unknown_call = call_known_function;
++    rt_log("[d3d11] Direct3D 11 on DXMT, statically linked\n");
++}
++#else
+ static void open_libraries(void) {
+     char folder[PATH_MAX];
+     if (!find_dxmt_folder(folder, sizeof folder)) {
+@@ -352,6 +363,7 @@ static void open_libraries(void) {
+     rt_unknown_call = call_known_function;
+     rt_log("[d3d11] Direct3D 11 on DXMT, from %s\n", folder);
+ }
++#endif
+ 
+ // ---------------- the game's window ----------------
+ // A swap chain presents to a window. DXMT was written for Wine, and gets a window's Metal layer from Wine's Mac
 diff --git a/win64/win64.mk b/win64/win64.mk
-index 32d85f3..f237c7a 100644
+index 32d85f3..c579a0a 100644
 --- a/win64/win64.mk
 +++ b/win64/win64.mk
 @@ -16,7 +16,15 @@
@@ -193,7 +272,7 @@ index 32d85f3..f237c7a 100644
  
  # ---- runtime ----
  FW_RT_C = rt.c teb.c kernel32.c handles.c files.c vulkan.c display.c window.c bcrypt.c input.c xaudio2.c pdh.c \
-@@ -169,12 +177,12 @@ LDFLAGS ?= $(ARCH) -Wl,-export_dynamic -Wl,-segaddr,__GUEST,0x140000000 -Wl,-seg
+@@ -169,18 +177,18 @@ LDFLAGS ?= $(ARCH) -Wl,-export_dynamic -Wl,-segaddr,__GUEST,0x140000000 -Wl,-seg
             -framework OpenGL -framework IOSurface -framework Security -framework IOKit
  else
  # iOS loads an app at a random address, so segments can't hold the guest ranges: rt.c maps them when the app starts
@@ -208,6 +287,13 @@ index 32d85f3..f237c7a 100644
  endif
  
  $(BUILD)/boot: $(BUILD)/libgame.a $(EXTRA_LIBS) $(EXTRA_LIBS_FORCE) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/fw/boot.o $(W64)/runtime/boot-Info.plist
+ 	$(CC) $(LDFLAGS) $(PGO_LDFLAGS) -Wl,-sectcreate,__TEXT,__info_plist,$(W64)/runtime/boot-Info.plist $(BUILD)/fw/boot.o $(RT_OBJ) $(GAME_OBJ) \
+ 	    $(BUILD)/libgame.a $(EXTRA_LIBS) $(foreach l,$(EXTRA_LIBS_FORCE),-Wl,-force_load,$(l)) $(HOST_LIBS) \
+-	    $(OPENSSL_LIBS) -o $@
++	    $(DXMT_LINK_FLAGS) $(OPENSSL_LIBS) -o $@
+ boot: $(BUILD)/boot
+ # the runtime alone (no translated game): a quick compile check
+ runtime: $(RT_OBJ) $(GAME_OBJ) $(BUILD)/fw/boot.o
 @@ -195,6 +203,8 @@ IOS_PROFILE ?=
  IOS_ENTITLEMENTS ?=
  # the app's icon: an image, or (unset) the icon of the game's own executable, as the Mac app has it
@@ -239,7 +325,18 @@ index 32d85f3..f237c7a 100644
  
  # ---- instruction fuzzer: every instruction form the exe uses, translated vs. original x86 (under Rosetta) ----
  fuzz:
-@@ -270,7 +282,7 @@ $$(BUILD)/$(3)/%.o: $(3)/%.c $$(W64)/runtime/cpu.h $$(W64)/runtime/tables.h
+@@ -240,8 +252,10 @@ include $(FW)/kosmickrisp/kosmickrisp.mk
+ # $(BUILD)/dxmt, which make_app.py puts in the app.
+ include $(FW)/dxmt/dxmt.mk
+ DXMT_HEADERS = $(DXMT_DIR)/include/native
++ifneq ($(PLATFORM_IS_IOS),1)
+ $(DXMT_STAGE)/VERSION:
+ 	$(MAKE) dxmt
++endif
+ $(BUILD)/fw/optional/d3d11_thunks.h: $(W64)/tools/gen_d3d11.py $(DXMT_STAGE)/VERSION
+ 	@mkdir -p $(dir $@)
+ 	$(PYTHON) $(W64)/tools/gen_d3d11.py $(DXMT_HEADERS)/directx $@
+@@ -270,7 +284,7 @@ $$(BUILD)/$(3)/%.o: $(3)/%.c $$(W64)/runtime/cpu.h $$(W64)/runtime/tables.h
  	@mkdir -p $$(dir $$@)
  	$$(CC) $$(GEN_CFLAGS) $(5) -c $$< -o $$@
  $$(BUILD)/lib$(1).a: $$($(1)_OBJ)

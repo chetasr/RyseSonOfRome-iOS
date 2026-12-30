@@ -1,3 +1,71 @@
+diff --git a/src/d3d10/d3d10core.cpp b/src/d3d10/d3d10core.cpp
+index bd7c7cf..5a7f2af 100644
+--- a/src/d3d10/d3d10core.cpp
++++ b/src/d3d10/d3d10core.cpp
+@@ -5,6 +5,9 @@
+ #include "log/log.hpp"
+ 
+ namespace dxmt {
++#if defined(DXMT_IOS)
++__attribute__((weak))
++#endif
+ Logger Logger::s_instance("d3d10core.log");
+ 
+ extern "C" HRESULT WINAPI D3D11CoreCreateDevice(
+diff --git a/src/d3d11/d3d11.cpp b/src/d3d11/d3d11.cpp
+index 948dc84..c98ccfe 100644
+--- a/src/d3d11/d3d11.cpp
++++ b/src/d3d11/d3d11.cpp
+@@ -27,6 +27,9 @@
+ #include <exception>
+ 
+ namespace dxmt {
++#if defined(DXMT_IOS)
++__attribute__((weak))
++#endif
+ Logger Logger::s_instance("d3d11.log");
+ 
+ extern "C" HRESULT WINAPI
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 53559c8..332469a 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -70,7 +70,7 @@ WMTColorSpace ConvertColorSpace(DXGI_COLOR_SPACE_TYPE color_space, bool hdr) {
+ /**
+  FIXME: duplicated implementation in dxgi_output.cpp
+ */
+-uint32_t
++static uint32_t
+ GetMonitorFormatBpp(DXGI_FORMAT Format) {
+   switch (Format) {
+   case DXGI_FORMAT_R8G8B8A8_UNORM:
+diff --git a/src/dxgi/dxgi.cpp b/src/dxgi/dxgi.cpp
+index e9d8100..a1d3a6f 100644
+--- a/src/dxgi/dxgi.cpp
++++ b/src/dxgi/dxgi.cpp
+@@ -6,6 +6,9 @@
+ #include <utility>
+ 
+ namespace dxmt {
++#if defined(DXMT_IOS)
++__attribute__((weak))
++#endif
+ Logger Logger::s_instance("dxgi.log");
+ 
+ VendorExtension g_extension_enabled = VendorExtension::None;
+diff --git a/src/dxgi/dxgi_output.cpp b/src/dxgi/dxgi_output.cpp
+index 43acbd0..958e946 100644
+--- a/src/dxgi/dxgi_output.cpp
++++ b/src/dxgi/dxgi_output.cpp
+@@ -18,7 +18,7 @@ namespace dxmt {
+  * \see
+  * https://github.com/microsoft/DirectXTex/blob/main/DirectXTex/DirectXTexUtil.cpp
+  */
+-uint32_t GetMonitorFormatBpp(DXGI_FORMAT Format) {
++static uint32_t GetMonitorFormatBpp(DXGI_FORMAT Format) {
+   switch (Format) {
+   case DXGI_FORMAT_R8G8B8A8_UNORM:
+   case DXGI_FORMAT_B8G8R8A8_UNORM:
 diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
 index f5a36e7..6c1f4f8 100644
 --- a/src/winemetal/unix/cache.c
@@ -55,7 +123,7 @@ index f5a36e7..6c1f4f8 100644
    params->ret_success = [MTLGetShaderCachePath() isEqualToString:resolved_path];
    [path release];
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 2776e47..d77f64d 100644
+index 2776e47..9eeb680 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
 @@ -1,14 +1,42 @@
@@ -159,15 +227,25 @@ index 2776e47..d77f64d 100644
  
  static NTSTATUS
  thunk_SM50GetArgumentsInfo(void *args) {
-@@ -2363,6 +2405,7 @@ GetDisplayColorGamut(ColorSyncProfileRef profile, struct WMTDisplayDescription *
+@@ -2326,6 +2368,7 @@ typedef struct icc_XYZ_t {
+   int32_t z;
+ } icc_XYZ_t;
+ 
++#if !TARGET_OS_IOS
+ bool
+ GetChromaticity_xy(ColorSyncProfileRef profile, CFStringRef tag, float *out_x, float *out_y) {
+   CFDataRef tag_data = ColorSyncProfileCopyTag(profile, tag);
+@@ -2362,7 +2405,9 @@ GetDisplayColorGamut(ColorSyncProfileRef profile, struct WMTDisplayDescription *
+              profile, kColorSyncSigBlueColorantTag, &desc_out->blue_primaries[0], &desc_out->blue_primaries[1]
           );
  }
++#endif
  
 +#if !TARGET_OS_IOS
  NSScreen *
  GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
    for (NSScreen *screen in [NSScreen screens]) {
-@@ -2373,12 +2416,27 @@ GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
+@@ -2373,12 +2418,27 @@ GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
    }
    return nil;
  }
@@ -196,7 +274,7 @@ index 2776e47..d77f64d 100644
    ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
    ColorSyncProfileRef fallback = NULL;
    if (!profile || !GetDisplayColorGamut(profile, desc_out)) {
-@@ -2404,6 +2462,7 @@ _WMTGetDisplayDescription(void *obj) {
+@@ -2404,6 +2464,7 @@ _WMTGetDisplayDescription(void *obj) {
      CFRelease(profile);
    if (fallback)
      CFRelease(fallback);
@@ -204,7 +282,7 @@ index 2776e47..d77f64d 100644
    return STATUS_SUCCESS;
  }
  
-@@ -2423,6 +2482,7 @@ _MetalLayer_getEDRValue(void *obj) {
+@@ -2423,6 +2484,7 @@ _MetalLayer_getEDRValue(void *obj) {
    value->maximum_edr_color_component_value = 1.0;
    value->maximum_potential_edr_color_component_value = 1.0;
  
@@ -212,7 +290,7 @@ index 2776e47..d77f64d 100644
    if (![layer.delegate isKindOfClass:NSView.class])
      return STATUS_SUCCESS;
  
-@@ -2438,6 +2498,7 @@ _MetalLayer_getEDRValue(void *obj) {
+@@ -2438,6 +2500,7 @@ _MetalLayer_getEDRValue(void *obj) {
    value->maximum_edr_color_component_value =
        layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
    value->maximum_potential_edr_color_component_value = screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
@@ -220,7 +298,7 @@ index 2776e47..d77f64d 100644
  
    return STATUS_SUCCESS;
  }
-@@ -2499,6 +2560,11 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
+@@ -2499,6 +2562,11 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
  
    @autoreleasepool {
    params->version = 0;
@@ -232,7 +310,7 @@ index 2776e47..d77f64d 100644
    if (![layer.delegate isKindOfClass:NSView.class])
      return STATUS_SUCCESS;
  
-@@ -2520,6 +2586,7 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
+@@ -2520,6 +2588,7 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
        layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
    params->edr_value.maximum_potential_edr_color_component_value =
        screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
@@ -240,7 +318,7 @@ index 2776e47..d77f64d 100644
    }
  
    return STATUS_SUCCESS;
-@@ -2656,8 +2723,10 @@ static NTSTATUS
+@@ -2656,8 +2725,10 @@ static NTSTATUS
  _MTLBuffer_updateContents(void *obj) {
    struct unixcall_mtlbuffer_updatecontents *params = obj;
    memcpy((void *)((char *)[(id<MTLBuffer>)params->buffer contents] + params->offset), params->data.ptr, params->length);
