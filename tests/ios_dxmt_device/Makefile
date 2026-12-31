@@ -1,6 +1,7 @@
-FW        = ../../framework
-BUILD     = build-ios
-DXMT      = ../../dxmt
+FW        = ../../third_party/framework
+BUILD     = ../../build/tests/ios_dxmt_device
+DXMT      = ../../third_party/dxmt
+DXMT_STAGE = ../../build/ios/dxmt
 SDK       ?= $(shell ls -d $(HOME)/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS*.sdk | sort | tail -1)
 LD64      ?= $(shell for p in $(HOME)/.swiftpm/swift-sdks/darwin.artifactbundle/toolset/bin/orig/ld64.lld $(HOME)/.swiftpm/swift-sdks/darwin.artifactbundle/toolset/bin/ld64.lld; do [ -x "$$p" ] && { echo "$$p"; break; }; done)
 TARGET     = -target arm64-apple-ios18.0 -isysroot $(SDK)
@@ -12,7 +13,7 @@ LDFLAGS    = $(TARGET) --ld-path=$(LD64) -mlinker-version=950 -Wl,-export_dynami
              -framework CoreGraphics -framework CoreFoundation -framework ColorSync -framework IOSurface \
              -framework Security -framework UniformTypeIdentifiers -framework AudioToolbox -framework AVFAudio \
              -lsqlite3 -lobjc -lc++
-LLVM_LIBS  = $(shell grep '^/' $(DXMT)/build-ios/link.txt 2>/dev/null)
+LLVM_LIBS  = $(shell grep '^/' $(DXMT_STAGE)/link.txt 2>/dev/null)
 APP_NAME   = RyseDxmtDevice
 APP_DISPLAY= Ryse DXMT Device
 BUNDLE_ID  = local.ryse.dxmtdevice
@@ -35,8 +36,8 @@ $(BUILD)/main.o: main.m
 	@mkdir -p $(dir $@)
 	clang $(CFLAGS) -fobjc-arc -c $< -o $@
 
-$(BUILD)/boot: $(BUILD)/d3d11_dxmt.o $(BUILD)/bridge_test_ios.o $(BUILD)/main.o | $(DXMT)/build-ios/libdxmt_ios.a
-	clang $(LDFLAGS) $(BUILD)/d3d11_dxmt.o $(BUILD)/bridge_test_ios.o $(BUILD)/main.o -Wl,-force_load,$(DXMT)/build-ios/libdxmt_ios.a $(LLVM_LIBS) -o $@
+$(BUILD)/boot: $(BUILD)/d3d11_dxmt.o $(BUILD)/bridge_test_ios.o $(BUILD)/main.o | $(DXMT_STAGE)/libdxmt_ios.a
+	clang $(LDFLAGS) $(BUILD)/d3d11_dxmt.o $(BUILD)/bridge_test_ios.o $(BUILD)/main.o -Wl,-force_load,$(DXMT_STAGE)/libdxmt_ios.a $(LLVM_LIBS) -o $@
 
 $(BUILD)/$(APP_NAME).app: $(BUILD)/boot
 	python3 $(FW)/tools/make_ios_app.py $(BUILD)/boot "$(BUILD)/$(APP_NAME).app" --name "$(APP_NAME)" \

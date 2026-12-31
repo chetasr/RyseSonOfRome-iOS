@@ -26,11 +26,506 @@ index 948dc84..c98ccfe 100644
  Logger Logger::s_instance("d3d11.log");
  
  extern "C" HRESULT WINAPI
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index a49dd16..f8fbfa4 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -4,6 +4,7 @@
+ #include "dxmt_buffer.hpp"
+ #include "dxmt_command_queue.hpp"
+ #include "dxmt_dynamic.hpp"
++#include <atomic>
+ 
+ namespace dxmt {
+ 
+@@ -122,6 +123,14 @@ public:
+         return allocation->mappedMemory(suballocation);
+       }
+     }
++#if DXMT_TRACE
++    if (dynamic->buffer->length() >= (2u << 20)) {
++      static std::atomic<unsigned> def_logs{0};
++      unsigned n = def_logs.fetch_add(1);
++      if (n < 8 || (n % 128) == 0)
++        WARN("def map discard len=", dynamic->buffer->length(), " coherent=", ctx_state.cmd_queue.CoherentSeqId(), " n=", n);
++    }
++#endif
+     Rc<BufferAllocation> new_allocation = dynamic->allocate(ctx_state.cmd_queue.CoherentSeqId());
+     uint32_t id = ctx_state.current_cmdlist->used_dynamic_buffers.size();
+     // track the current allocation in case of a following NO_OVERWRITE map
+@@ -506,7 +515,14 @@ public:
+   void
+   CreateCommandList(ID3D11CommandList **ppCommandList) override {
+     std::unique_lock<dxmt::mutex> lock(mutex);
++#if DXMT_TRACE
++    static unsigned reuse_logs = 0, new_logs = 0;
++#endif
+     if (!free_commandlist.empty()) {
++#if DXMT_TRACE
++      if (reuse_logs++ < 8 || (reuse_logs % 512) == 0)
++        WARN("cmdlist reuse n=", reuse_logs, " free=", free_commandlist.size());
++#endif
+       free_commandlist.back()->QueryInterface(IID_PPV_ARGS(ppCommandList));
+       free_commandlist.pop_back();
+       return;
+@@ -514,6 +530,10 @@ public:
+     auto instance = std::make_unique<MTLD3D11CommandList>(device, this, 0);
+     *ppCommandList = ref(instance.get());
+     instances.push_back(std::move(instance));
++#if DXMT_TRACE
++    if (new_logs++ < 8 || (new_logs % 128) == 0)
++      WARN("cmdlist new n=", new_logs, " instances=", instances.size());
++#endif
+     return;
+   };
+ 
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 90e0703..1cf9f8b 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -7,6 +7,7 @@
+ #include "d3d11_context_impl.cpp"
+ #include "dxmt_context.hpp"
+ #include "dxmt_staging.hpp"
++#include <atomic>
+ 
+ namespace dxmt {
+ struct ContextInternalState {
+@@ -128,6 +129,14 @@ public:
+         allocation->useSuballocation(next_sub);
+       });
+     } else {
++#if DXMT_TRACE
++      if (dynamic->buffer->length() >= (2u << 20)) {
++        static std::atomic<unsigned> imm_logs{0};
++        unsigned n = imm_logs.fetch_add(1);
++        if (n < 8 || (n % 128) == 0)
++          WARN("imm map discard len=", dynamic->buffer->length(), " seq=", current_seq_id, " coherent=", coherent_seq_id, " n=", n);
++      }
++#endif
+       dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), 0, false);
+       EmitST([allocation = dynamic->immediateName(),
+               buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index d2ef5d4..3805141 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -5458,8 +5458,8 @@ public:
+     issued_event_query.clear();
+     issued_timestamp_query.clear();
+     list.reset();
+-    staging_allocator.free_blocks(~0uLL);
+-    cpu_command_allocator.free_blocks(~0uLL);
++    staging_allocator.reset_blocks();
++    cpu_command_allocator.reset_blocks();
+ 
+     promote_flush = false;
+   };
+@@ -5499,13 +5499,13 @@ public:
+ 
+   std::tuple<WMT::Buffer, uint64_t>
+   AllocateStagingBuffer(size_t size, size_t alignment) {
+-    auto [block, offset] = staging_allocator.allocate(1, 0, size, alignment);
++    auto [block, offset] = staging_allocator.allocate(0, 1, size, alignment);
+     return {block.buffer, offset};
+   }
+ 
+   void *
+   allocate_cpu_heap(size_t size, size_t alignment) {
+-    auto [block, offset] = cpu_command_allocator.allocate(1, 0, size, alignment);
++    auto [block, offset] = cpu_command_allocator.allocate(0, 1, size, alignment);
+     return ptr_add(block.ptr, offset);
+   }
+ 
+diff --git a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
+index 8ea32be..df982c3 100644
+--- a/src/d3d11/d3d11_pipeline.cpp
++++ b/src/d3d11/d3d11_pipeline.cpp
+@@ -4,7 +4,163 @@
+ #include "d3d11_device.hpp"
+ #include "d3d11_shader.hpp"
+ #include "log/log.hpp"
++#include "util_env.hpp"
+ #include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <unistd.h>
++
++namespace dxmt {
++
++static std::atomic<PipelineArchive *> active_archive{nullptr};
++
++extern "C" void dxmt_pipeline_archive_flush(void) {
++  if (auto *archive = active_archive.load(std::memory_order_acquire))
++    archive->flush();
++}
++
++PipelineArchive::PipelineArchive(WMT::Device device) {
++  const char *disable = getenv("DXMT_BINARY_ARCHIVE");
++  if (disable && !strcmp(disable, "0"))
++    return;
++  const char *override_path = getenv("DXMT_BINARY_ARCHIVE_PATH");
++  if (override_path && *override_path) {
++    path_ = override_path;
++  } else {
++    std::string home = env::getEnvVar("HOME");
++    if (home.empty())
++      return;
++    path_ = home + "/Library/Caches/dxmt/pipeline_archive.metallib";
++  }
++  std::error_code ec;
++  std::filesystem::create_directories(std::filesystem::path(path_).parent_path(), ec);
++  bool exists = access(path_.c_str(), R_OK) == 0;
++  WMT::Reference<WMT::Error> err;
++  archive_ = device.newBinaryArchive(exists ? path_.c_str() : nullptr, err);
++  if (!archive_ && exists) {
++    WARN("Failed to load Metal pipeline archive ", path_, ", recreating: ",
++         err ? err.description().getUTF8String() : "unknown error");
++    unlink(path_.c_str());
++    err = nullptr;
++    archive_ = device.newBinaryArchive(nullptr, err);
++  }
++  if (!archive_) {
++    WARN("Failed to open Metal pipeline archive ", path_, ": ",
++         err ? err.description().getUTF8String() : "unknown error");
++    return;
++  }
++  active_archive.store(this, std::memory_order_release);
++}
++
++PipelineArchive::~PipelineArchive() {
++  if (active_archive.load(std::memory_order_acquire) == this)
++    active_archive.store(nullptr, std::memory_order_release);
++}
++
++bool PipelineArchive::createRenderPipelineState(WMT::Device device, WMTRenderPipelineInfo &info,
++                                                WMT::Reference<WMT::RenderPipelineState> &state,
++                                                WMT::Reference<WMT::Error> &err) {
++  info.record_pipeline = false;
++  if (!archive_ || !info.fragment_function) {
++    if (archive_)
++      skipped_.fetch_add(1, std::memory_order_relaxed);
++    state = device.newRenderPipelineState(info, err);
++    return state != nullptr;
++  }
++  std::shared_lock<std::shared_mutex> lock(mutex_);
++  obj_handle_t handles[1] = {archive_.handle};
++  info.binary_archives_for_lookup.set(handles);
++  info.num_binary_archives_for_lookup = 1;
++  info.binary_archive_for_serialization = NULL_OBJECT_HANDLE;
++  info.fail_on_binary_archive_miss = true;
++  // A hit still records its descriptor: if serialization later needs a fresh archive, it must
++  // include the pipelines that came from the loaded archive too.
++  info.record_pipeline = true;
++  state = device.newRenderPipelineState(info, err);
++  if (state) {
++    hits_.fetch_add(1, std::memory_order_relaxed);
++    return true;
++  }
++  err = nullptr;
++  info.fail_on_binary_archive_miss = false;
++  info.record_pipeline = false;
++  info.binary_archive_for_serialization =
++      sealed_.load(std::memory_order_relaxed) ? NULL_OBJECT_HANDLE : archive_.handle;
++  state = device.newRenderPipelineState(info, err);
++  if (state) {
++    misses_.fetch_add(1, std::memory_order_relaxed);
++    if (!sealed_.load(std::memory_order_relaxed))
++      dirty_.store(true, std::memory_order_relaxed);
++    return true;
++  }
++  return false;
++}
++
++bool PipelineArchive::createComputePipelineState(WMT::Device device, WMTComputePipelineInfo &info,
++                                                 WMT::Reference<WMT::ComputePipelineState> &state,
++                                                 WMT::Reference<WMT::Error> &err) {
++  info.record_pipeline = false;
++  if (!archive_) {
++    state = device.newComputePipelineState(info, err);
++    return state != nullptr;
++  }
++  std::shared_lock<std::shared_mutex> lock(mutex_);
++  obj_handle_t handles[1] = {archive_.handle};
++  info.binary_archives_for_lookup.set(handles);
++  info.num_binary_archives_for_lookup = 1;
++  info.binary_archive_for_serialization = NULL_OBJECT_HANDLE;
++  info.fail_on_binary_archive_miss = true;
++  info.record_pipeline = true;
++  state = device.newComputePipelineState(info, err);
++  if (state) {
++    hits_.fetch_add(1, std::memory_order_relaxed);
++    return true;
++  }
++  err = nullptr;
++  info.fail_on_binary_archive_miss = false;
++  info.record_pipeline = false;
++  info.binary_archive_for_serialization =
++      sealed_.load(std::memory_order_relaxed) ? NULL_OBJECT_HANDLE : archive_.handle;
++  state = device.newComputePipelineState(info, err);
++  if (state) {
++    misses_.fetch_add(1, std::memory_order_relaxed);
++    if (!sealed_.load(std::memory_order_relaxed))
++      dirty_.store(true, std::memory_order_relaxed);
++    return true;
++  }
++  return false;
++}
++
++void PipelineArchive::flush() {
++  if (!archive_ || path_.empty())
++    return;
++  std::unique_lock<std::shared_mutex> lock(mutex_);
++  if (dirty_.load(std::memory_order_relaxed)) {
++    std::string tmp = path_ + ".tmp";
++    WMT::Reference<WMT::Error> err;
++    archive_.serialize(tmp.c_str(), err);
++    if (err) {
++      WARN("Failed to serialize Metal pipeline archive: ", err.description().getUTF8String(),
++           " (sealing archive; the last saved file stays usable)");
++      unlink(tmp.c_str());
++      sealed_.store(true, std::memory_order_relaxed);
++      dirty_.store(false, std::memory_order_relaxed);
++    } else if (rename(tmp.c_str(), path_.c_str()) != 0) {
++      WARN("Failed to replace Metal pipeline archive ", path_);
++      unlink(tmp.c_str());
++      sealed_.store(true, std::memory_order_relaxed);
++      dirty_.store(false, std::memory_order_relaxed);
++    } else {
++      dirty_.store(false, std::memory_order_relaxed);
++    }
++  }
++  Logger::info(str::format("Pipeline archive ", path_, ": ", hits_.load(), " hit, ", misses_.load(), " miss, ",
++                           skipped_.load(), " skipped"));
++}
++
++} // namespace dxmt
+ 
+ namespace dxmt {
+ 
+@@ -12,11 +168,12 @@ class MTLCompiledGraphicsPipelineImpl
+     : public MTLCompiledGraphicsPipeline {
+ public:
+   MTLCompiledGraphicsPipelineImpl(MTLD3D11Device *pDevice,
+-                              MTL_GRAPHICS_PIPELINE_DESC *pDesc)
++                              MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++                              PipelineArchive *archive)
+       : num_rtvs(pDesc->NumColorAttachments),
+         depth_stencil_format(pDesc->DepthStencilFormat),
+         topology_class(pDesc->TopologyClass), device_(pDevice),
+-        pBlendState(pDesc->BlendState),
++        archive_(archive), pBlendState(pDesc->BlendState),
+         RasterizationEnabled(pDesc->RasterizationEnabled),
+         SampleCount(pDesc->SampleCount) {
+     uint32_t unorm_output_reg_mask = 0;
+@@ -96,10 +253,16 @@ public:
+     info.immutable_vertex_buffers = (1 << 16) | (1 << 29) | (1 << 30);
+     info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
+ 
+-    state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
++    bool ok;
++    if (archive_)
++      ok = archive_->createRenderPipelineState(device_->GetMTLDevice(), info, state_, err);
++    else {
++      state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
++      ok = state_ != nullptr;
++    }
+ 
+-    if (state_ == nullptr) {
+-      ERR("Failed to create PSO: ", err.description().getUTF8String());
++    if (!ok) {
++      ERR("Failed to create PSO: ", err ? err.description().getUTF8String() : "unknown error");
+       return this;
+     }
+ 
+@@ -122,6 +285,7 @@ private:
+   WMTPixelFormat depth_stencil_format;
+   WMTPrimitiveTopologyClass topology_class;
+   MTLD3D11Device *device_;
++  PipelineArchive *archive_;
+   std::atomic_bool ready_;
+   CompiledShader *VertexShader;
+   CompiledShader *PixelShader;
+@@ -133,15 +297,17 @@ private:
+ 
+ std::unique_ptr<MTLCompiledGraphicsPipeline>
+ CreateGraphicsPipeline(MTLD3D11Device *pDevice,
+-                       MTL_GRAPHICS_PIPELINE_DESC *pDesc) {
+-  return std::make_unique<MTLCompiledGraphicsPipelineImpl>(pDevice, pDesc);
++                       MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++                       PipelineArchive *archive) {
++  return std::make_unique<MTLCompiledGraphicsPipelineImpl>(pDevice, pDesc, archive);
+ }
+ 
+ class MTLCompiledComputePipelineImpl
+     : public MTLCompiledComputePipeline {
+ public:
+-  MTLCompiledComputePipelineImpl(MTLD3D11Device *pDevice, ManagedShader shader)
+-      : device_(pDevice) {
++  MTLCompiledComputePipelineImpl(MTLD3D11Device *pDevice, ManagedShader shader,
++                                 PipelineArchive *archive)
++      : device_(pDevice), archive_(archive) {
+     ComputeShader = shader->get_shader(ShaderVariantDefault{});
+     uint32_t total_tgsize = shader->reflection().ThreadgroupSize[0] *
+                             shader->reflection().ThreadgroupSize[1] *
+@@ -172,10 +338,16 @@ public:
+     info.tgsize_is_multiple_of_sgwidth = tgsize_is_multiple_of_sgwidth;
+     info.immutable_buffers = (1 << 29) | (1 << 30);
+ 
+-    state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
++    bool ok;
++    if (archive_)
++      ok = archive_->createComputePipelineState(device_->GetMTLDevice(), info, state_, err);
++    else {
++      state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
++      ok = state_ != nullptr;
++    }
+ 
+-    if (!state_) {
+-      ERR("Failed to create compute PSO: ", err.description().getUTF8String());
++    if (!ok) {
++      ERR("Failed to create compute PSO: ", err ? err.description().getUTF8String() : "unknown error");
+       return this;
+     }
+ 
+@@ -193,6 +365,7 @@ public:
+ 
+ private:
+   MTLD3D11Device *device_;
++  PipelineArchive *archive_;
+   std::atomic_bool ready_;
+   CompiledShader *ComputeShader;
+   WMT::Reference<WMT::ComputePipelineState> state_;
+@@ -200,8 +373,9 @@ private:
+ };
+ 
+ std::unique_ptr<MTLCompiledComputePipeline>
+-CreateComputePipeline(MTLD3D11Device *pDevice, ManagedShader ComputeShader) {
+-  return std::make_unique<MTLCompiledComputePipelineImpl>(pDevice, ComputeShader);
++CreateComputePipeline(MTLD3D11Device *pDevice, ManagedShader ComputeShader,
++                      PipelineArchive *archive) {
++  return std::make_unique<MTLCompiledComputePipelineImpl>(pDevice, ComputeShader, archive);
+ }
+ 
+ } // namespace dxmt
+\ No newline at end of file
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+index 1a9c4f4..3622e7c 100644
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -6,6 +6,42 @@
+ #include "d3d11_shader.hpp"
+ #include "d3d11_state_object.hpp"
+ #include "util_hash.hpp"
++#include <atomic>
++#include <mutex>
++#include <shared_mutex>
++#include <string>
++
++namespace dxmt {
++
++// Persistent Metal binary archive for compiled pipeline states. Without it every launch recompiles
++// the pipeline states the game creates during the first seconds of a level.
++class PipelineArchive {
++public:
++  explicit PipelineArchive(WMT::Device device);
++  ~PipelineArchive();
++
++  bool createRenderPipelineState(WMT::Device device, WMTRenderPipelineInfo &info,
++                                 WMT::Reference<WMT::RenderPipelineState> &state,
++                                 WMT::Reference<WMT::Error> &err);
++  bool createComputePipelineState(WMT::Device device, WMTComputePipelineInfo &info,
++                                  WMT::Reference<WMT::ComputePipelineState> &state,
++                                  WMT::Reference<WMT::Error> &err);
++  void flush();
++
++private:
++  void serialize();
++
++  WMT::Reference<WMT::BinaryArchive> archive_;
++  std::shared_mutex mutex_;
++  std::string path_;
++  std::atomic<uint64_t> hits_{0};
++  std::atomic<uint64_t> misses_{0};
++  std::atomic<uint64_t> skipped_{0};
++  std::atomic<bool> dirty_{false};
++  std::atomic<bool> sealed_{false};
++};
++
++} // namespace dxmt
+ 
+ struct MTL_GRAPHICS_PIPELINE_DESC {
+   ManagedShader VertexShader;
+@@ -164,9 +200,12 @@ public:
+ };
+ 
+ std::unique_ptr<MTLCompiledGraphicsPipeline>
+-CreateGraphicsPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc);
++CreateGraphicsPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++                       PipelineArchive *archive = nullptr);
+ 
+-std::unique_ptr<MTLCompiledComputePipeline> CreateComputePipeline(MTLD3D11Device *pDevice, ManagedShader ComputeShader);
++std::unique_ptr<MTLCompiledComputePipeline>
++CreateComputePipeline(MTLD3D11Device *pDevice, ManagedShader ComputeShader,
++                      PipelineArchive *archive = nullptr);
+ 
+ std::unique_ptr<MTLCompiledGeometryPipeline>
+ CreateGeometryPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc);
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index ec17d04..01f43eb 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -189,6 +189,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+   };
+ 
+   ShaderCache& scache_;
++  std::unique_ptr<PipelineArchive> archive_;
+ 
+   task_scheduler<ThreadpoolWork *> scheduler_;
+ 
+@@ -385,7 +386,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       *ppPipeline = iter->second.get();
+       return;
+     }
+-    auto [iter, inserted] = pipelines_.insert({*pDesc, CreateGraphicsPipeline(device, pDesc)});
++    auto [iter, inserted] = pipelines_.insert({*pDesc, CreateGraphicsPipeline(device, pDesc, archive_.get())});
+     if (!inserted) {
+       D3D11_ASSERT(0 && "duplicated graphics pipeline");
+     } else {
+@@ -438,7 +439,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       *ppPipeline = iter->second.get();
+       return;
+     }
+-    auto [iter, inserted] = pipelines_cs_.insert({pDesc->ComputeShader, CreateComputePipeline(device, pDesc->ComputeShader)});
++    auto [iter, inserted] = pipelines_cs_.insert(
++        {pDesc->ComputeShader, CreateComputePipeline(device, pDesc->ComputeShader, archive_.get())});
+     if (!inserted) {
+       D3D11_ASSERT(0 && "duplicated compute pipeline");
+     } else {
+@@ -450,6 +452,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+ public:
+   PipelineCache(MTLD3D11Device *pDevice) :
+       scache_(ShaderCache::getInstance(pDevice->GetDXMTDevice().metalVersion())),
++      archive_(std::make_unique<PipelineArchive>(pDevice->GetMTLDevice())),
+       device(pDevice),
+       blend_states(pDevice),
+       so_layouts(pDevice) {};
 diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
-index 53559c8..332469a 100644
+index 53559c8..2b4f76e 100644
 --- a/src/d3d11/d3d11_swapchain.cpp
 +++ b/src/d3d11/d3d11_swapchain.cpp
-@@ -70,7 +70,7 @@ WMTColorSpace ConvertColorSpace(DXGI_COLOR_SPACE_TYPE color_space, bool hdr) {
+@@ -25,6 +25,8 @@
+ #include "dxmt_presenter.hpp"
+ #include <atomic>
+ #include <cfloat>
++#include <cerrno>
++#include <ctime>
+ #include <format>
+ 
+ /**
+@@ -70,7 +72,7 @@ WMTColorSpace ConvertColorSpace(DXGI_COLOR_SPACE_TYPE color_space, bool hdr) {
  /**
   FIXME: duplicated implementation in dxgi_output.cpp
  */
@@ -39,6 +534,72 @@ index 53559c8..332469a 100644
  GetMonitorFormatBpp(DXGI_FORMAT Format) {
    switch (Format) {
    case DXGI_FORMAT_R8G8B8A8_UNORM:
+@@ -175,6 +177,8 @@ public:
+       init_refresh_rate_ = (double)current_mode.refreshRate.numerator /
+                            (double)current_mode.refreshRate.denominator;
+     }
++    Logger::info(str::format("Swapchain ", desc_.Width, "x", desc_.Height, ": preferredMaxFrameRate ",
++                             preferred_max_frame_rate, ", display refresh ", init_refresh_rate_));
+ 
+     handle_alt_tab_ = Config::getInstance().getOption<bool>("dxgi.handleAltTab", false);
+ 
+@@ -491,6 +495,7 @@ public:
+       if (ConvertSwapChainFormat(Format) != WMTPixelFormatInvalid)
+         desc_.Format = Format;
+     }
++    Logger::info(str::format("Swapchain resize ", desc_.Width, "x", desc_.Height));
+ 
+     backbuffer_ = nullptr;
+     if (desc_.Width == 0 || desc_.Height == 0) {
+@@ -757,6 +762,26 @@ public:
+     if (should_exit_fs)
+       SetFullscreenState(FALSE, nullptr);
+ 
++    if (preferred_max_frame_rate > 0) {
++      // presentDrawableAfterMinimumDuration is not honored reliably for this layer on iOS, so pace
++      // the frame loop explicitly; the layer still vsyncs the paced presents.
++      struct timespec now;
++      clock_gettime(CLOCK_MONOTONIC, &now);
++      int64_t now_ns = (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
++      int64_t period_ns = 1000000000LL / preferred_max_frame_rate;
++      if (next_present_ns_ && now_ns < next_present_ns_) {
++        int64_t remaining = next_present_ns_ - now_ns;
++        struct timespec delay = {(time_t)(remaining / 1000000000LL), (long)(remaining % 1000000000LL)};
++        while (nanosleep(&delay, &delay) == -1 && errno == EINTR) {
++        }
++        clock_gettime(CLOCK_MONOTONIC, &now);
++        now_ns = (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
++      }
++      next_present_ns_ = std::max(next_present_ns_, now_ns) + period_ns;
++      if (next_present_ns_ < now_ns + period_ns)
++        next_present_ns_ = now_ns + period_ns;
++    }
++
+     std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
+ 
+     device_context_->PrepareFlush();
+@@ -767,10 +792,9 @@ public:
+     }
+ 
+     double vsync_duration =
+-        std::max(SyncInterval * 1.0 /
+-                     (preferred_max_frame_rate ? preferred_max_frame_rate
+-                                               : init_refresh_rate_),
+-                 preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0);
++        preferred_max_frame_rate > 0
++            ? 0.0
++            : std::max(SyncInterval * 1.0 / init_refresh_rate_, 0.0);
+ 
+     auto &cmd_queue = device_->GetDXMTDevice().queue();
+     auto chunk = cmd_queue.CurrentChunk();
+@@ -1081,6 +1105,7 @@ private:
+   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+   double init_refresh_rate_ = DBL_MAX;
+   int preferred_max_frame_rate = 0;
++  int64_t next_present_ns_ = 0;
+   HUDState hud;
+   Rc<Presenter> presenter;
+   ModeSetGuard modeset_guard_;
 diff --git a/src/dxgi/dxgi.cpp b/src/dxgi/dxgi.cpp
 index e9d8100..a1d3a6f 100644
 --- a/src/dxgi/dxgi.cpp
@@ -66,6 +627,457 @@ index 43acbd0..958e946 100644
    switch (Format) {
    case DXGI_FORMAT_R8G8B8A8_UNORM:
    case DXGI_FORMAT_B8G8R8A8_UNORM:
+diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+index 9a4139d..c3a4372 100644
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -22,12 +22,19 @@
+ #include "util_likely.hpp"
+ #include "util_math.hpp"
+ #include "wsi_platform.hpp"
++#if DXMT_TRACE
++#include "log/log.hpp"
++#endif
++#include <atomic>
+ #include <cassert>
+ #include <mutex>
+ 
+ namespace dxmt {
+ 
+ std::atomic_uint64_t global_buffer_seq = {0};
++#if DXMT_TRACE
++static std::atomic<uint64_t> big_buffer_live_bytes{0};
++#endif
+ 
+ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags) :
+     info_(info),
+@@ -45,6 +52,15 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
+     placed_buffer = wsi::aligned_malloc(info_.length, DXMT_PAGE_SIZE);
+     info_.memory.set(placed_buffer);
+   }
++#if DXMT_TRACE
++  static std::atomic<unsigned> big_alloc_logs{0};
++  if (info_.length >= (2u << 20)) {
++    auto live = big_buffer_live_bytes.fetch_add(info_.length) + info_.length;
++    unsigned n = big_alloc_logs.fetch_add(1);
++    if (n < 16 || (n % 128) == 0)
++      WARN("buffer alloc len=", info_.length, " flags=", flags_.raw(), " liveMB=", live >> 20, " n=", n);
++  }
++#endif
+   obj_ = device.newBuffer(info_);
+   gpuAddress_ = info_.gpu_address;
+   mappedMemory_ = info_.memory.get_accessible_or_null();
+@@ -72,6 +88,11 @@ BufferAllocation::BufferAllocation(
+ 
+ void
+ BufferAllocation::free() {
++#if DXMT_TRACE
++  if (info_.length >= (2u << 20)) {
++    big_buffer_live_bytes.fetch_sub(info_.length);
++  }
++#endif
+   if (placed_buffer) {
+     wsi::aligned_free(placed_buffer);
+     placed_buffer = nullptr;
+diff --git a/src/dxmt/dxmt_dynamic.cpp b/src/dxmt/dxmt_dynamic.cpp
+index ce7941e..a262370 100644
+--- a/src/dxmt/dxmt_dynamic.cpp
++++ b/src/dxmt/dxmt_dynamic.cpp
+@@ -1,5 +1,9 @@
+ #include "dxmt_dynamic.hpp"
+ #include "dxmt_texture.hpp"
++#if DXMT_TRACE
++#include "log/log.hpp"
++#endif
++#include <atomic>
+ 
+ namespace dxmt {
+ DynamicBuffer::DynamicBuffer(Buffer *buffer, Flags<BufferAllocationFlag> flags) :
+@@ -34,8 +38,17 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id) {
+     fifo.pop();
+     break;
+   }
+-  if (!ret.ptr())
++  if (!ret.ptr()) {
++#if DXMT_TRACE
++    if (buffer->length() >= (2u << 20)) {
++      static std::atomic<unsigned> miss_logs{0};
++      unsigned n = miss_logs.fetch_add(1);
++      if (n < 16 || (n % 128) == 0)
++        WARN("dynamic miss len=", buffer->length(), " fifo=", fifo.size(), " coherent=", coherent_seq_id, " n=", n);
++    }
++#endif
+     ret = buffer->allocate(flags_);
++  }
+   return ret;
+ }
+ 
+diff --git a/src/dxmt/dxmt_occlusion_query.hpp b/src/dxmt/dxmt_occlusion_query.hpp
+index 56e9e76..2a1ad10 100644
+--- a/src/dxmt/dxmt_occlusion_query.hpp
++++ b/src/dxmt/dxmt_occlusion_query.hpp
+@@ -1,6 +1,9 @@
+ #pragma once
+ 
+ #include "Metal.hpp"
++#if DXMT_TRACE
++#include "log/log.hpp"
++#endif
+ #include "rc/util_rc_ptr.hpp"
+ #include "wsi_platform.hpp"
+ #include <atomic>
+@@ -170,6 +173,14 @@ public:
+         visibility_result_heap_info.memory.set(wsi::aligned_malloc(num_results * sizeof(uint64_t), DXMT_PAGE_SIZE));
+ #endif
+         visibility_result_heap_info.length = num_results * sizeof(uint64_t);
++#if DXMT_TRACE
++        if (visibility_result_heap_info.length >= (2u << 20)) {
++          static std::atomic<unsigned> readback_logs{0};
++          unsigned n = readback_logs.fetch_add(1);
++          if (n < 8 || (n % 128) == 0)
++            WARN("visibility readback len=", visibility_result_heap_info.length, " n=", n);
++        }
++#endif
+         visibility_result_heap = device.newBuffer(visibility_result_heap_info);
+       }
+   ~VisibilityResultReadback() {
+diff --git a/src/dxmt/dxmt_resource_initializer.cpp b/src/dxmt/dxmt_resource_initializer.cpp
+index b961a6a..58b3d45 100644
+--- a/src/dxmt/dxmt_resource_initializer.cpp
++++ b/src/dxmt/dxmt_resource_initializer.cpp
+@@ -18,6 +18,9 @@
+ 
+ #include "Metal.hpp"
+ #include "dxmt_resource_initializer.hpp"
++#if DXMT_TRACE
++#include "log/log.hpp"
++#endif
+ #include "dxmt_format.hpp"
+ #include "util_math.hpp"
+ #include <cstdint>
+@@ -484,6 +487,9 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
+     buffer_info.length = size;
+     buffer_info.memory.set(nullptr);
+     buffer_info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
++#if DXMT_TRACE
++    WARN("zero buffer new len=", size);
++#endif
+     zero_buffer_ = device_.newBuffer(buffer_info);
+     zero_buffer_size_ = size;
+ 
+diff --git a/src/dxmt/dxmt_ring_bump_allocator.hpp b/src/dxmt/dxmt_ring_bump_allocator.hpp
+index 5c92d92..89d4670 100644
+--- a/src/dxmt/dxmt_ring_bump_allocator.hpp
++++ b/src/dxmt/dxmt_ring_bump_allocator.hpp
+@@ -4,6 +4,7 @@
+ #include "log/log.hpp"
+ #include "thread.hpp"
+ #include "util_math.hpp"
++#include <atomic>
+ #include <mutex>
+ #include <queue>
+ 
+@@ -25,6 +26,7 @@ public:
+   allocate(uint64_t seq_id, uint64_t coherent_id, size_t size, size_t alignment);
+ 
+   void free_blocks(uint64_t coherent_id);
++  void reset_blocks();
+ 
+ private:
+   struct Allocation {
+@@ -184,6 +186,26 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate(
+   );
+ };
+ 
++template <typename Allocator, size_t BlockSize, class mutex>
++void
++RingBumpState<Allocator, BlockSize, mutex>::reset_blocks() {
++  std::lock_guard<mutex> lock(mutex_);
++  std::queue<Allocation> kept;
++  size_t kept_count = 0;
++  while (!fifo.empty()) {
++    auto &front = fifo.front();
++    if (front.total_size == BlockSize && kept_count < 4) {
++      front.allocated_size = 0;
++      front.last_used_seq_id = 0;
++      front.inc_time_to_live = 0;
++      kept.push(std::move(front));
++      kept_count++;
++    }
++    fifo.pop();
++  }
++  fifo.swap(kept);
++}
++
+ template <typename Allocator, size_t BlockSize, class mutex>
+ void
+ RingBumpState<Allocator, BlockSize, mutex>::free_blocks(uint64_t coherent_id) {
+@@ -220,14 +242,28 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
+         front.last_used_seq_id = seq_id;
+         front.allocated_size = 0;
+         front.inc_time_to_live = 0;
++#if DXMT_TRACE
++        static std::atomic<unsigned> reuse_logs{0};
++        unsigned reuse_log = reuse_logs.fetch_add(1);
++        if (BlockSize >= (2u << 20) && (reuse_log < 4 || (reuse_log % 256) == 0))
++          WARN("ring reuse size ", block_size, " seq ", seq_id, " coherent ", coherent_id, " fifo ", fifo.size());
++#endif
+         fifo.push(std::move(front));
+         fifo.pop();
+         return fifo.back();
+       }
++#if DXMT_TRACE
+       WARN("forced to allocate new block of size ", block_size);
++#endif
+     }
+     break;
+   }
++#if DXMT_TRACE
++  static std::atomic<unsigned> new_logs{0};
++  unsigned new_log = new_logs.fetch_add(1);
++  if (BlockSize >= (2u << 20) && (new_log < 8 || (new_log % 256) == 0))
++    WARN("ring new block size ", block_size, " seq ", seq_id, " coherent ", coherent_id, " fifo ", fifo.size());
++#endif
+   fifo.push({
+       .allocated_size = 0,
+       .total_size = block_size,
+diff --git a/src/dxmt/dxmt_staging.cpp b/src/dxmt/dxmt_staging.cpp
+index 80a3d62..d43d9fd 100644
+--- a/src/dxmt/dxmt_staging.cpp
++++ b/src/dxmt/dxmt_staging.cpp
+@@ -1,4 +1,9 @@
+ #include "dxmt_staging.hpp"
++#if DXMT_TRACE
++#include "log/log.hpp"
++#include <atomic>
++#endif
++#include <atomic>
+ #include <cassert>
+ 
+ namespace dxmt {
+@@ -47,8 +52,16 @@ StagingResource::tryMap(uint64_t coherent_seq_id, bool read, bool write) {
+   if (read && coherent_seq_id < cpu_coherent_after_finished_seq_id)
+     return StagingMapResult(cpu_coherent_after_finished_seq_id - coherent_seq_id);
+   if (write && coherent_seq_id < gpu_occupied_until_finished_seq_id) {
+-    if (coherent_seq_id >= cpu_coherent_after_finished_seq_id)
++    if (coherent_seq_id >= cpu_coherent_after_finished_seq_id && buffer_pool.size() < 4)
+       return StagingMapResult::Renamable;
++#if DXMT_TRACE
++    static std::atomic<unsigned> cap_logs{0};
++    if (coherent_seq_id >= cpu_coherent_after_finished_seq_id) {
++      unsigned n = cap_logs.fetch_add(1);
++      if (n < 4 || (n % 256) == 0)
++        WARN("staging rename cap len=", length, " pool=", buffer_pool.size(), " n=", n);
++    }
++#endif
+     return StagingMapResult(gpu_occupied_until_finished_seq_id - coherent_seq_id);
+   }
+   return StagingMapResult::Mappable;
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index 0e5b4bd..b2980a6 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -19,6 +19,9 @@
+ #include "dxmt_texture.hpp"
+ #include "dxmt_residency.hpp"
+ #include "wsi_platform.hpp"
++#if DXMT_TRACE
++#include "log/log.hpp"
++#endif
+ #include <atomic>
+ #include <cassert>
+ 
+@@ -195,6 +198,14 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
+     buffer_info.memory.set(nullptr);
+ #ifdef __i386__
+     buffer_info.memory.set(wsi::aligned_malloc(bytes_per_image_, DXMT_PAGE_SIZE));
++#endif
++#if DXMT_TRACE
++    static std::atomic<unsigned> texbuf_logs{0};
++    if (bytes_per_image_ >= (2u << 20)) {
++      unsigned n = texbuf_logs.fetch_add(1);
++      if (n < 8 || (n % 128) == 0)
++        WARN("texbuffer alloc len=", bytes_per_image_, " n=", n);
++    }
+ #endif
+     auto buffer = device_.newBuffer(buffer_info);
+     return new TextureAllocation(this, std::move(buffer), buffer_info.memory.get(), info, bytes_per_row_, flags);
+diff --git a/src/util/util_win32_compat.h b/src/util/util_win32_compat.h
+index 87c8505..c78e87b 100644
+--- a/src/util/util_win32_compat.h
++++ b/src/util/util_win32_compat.h
+@@ -67,19 +67,28 @@ inline DWORD MAKELONG(WORD a, WORD b) {
+ 
+ typedef SECURITY_ATTRIBUTES *LPSECURITY_ATTRIBUTES;
+ 
++// The D3D11 swapchain only releases its present semaphore from the Metal command stream and never waits on it;
++// a dummy non-null handle keeps the per-frame release quiet without pulling in Windows synchronization.
+ inline HANDLE CreateSemaphore(LPSECURITY_ATTRIBUTES lpSemaphoreAttributes,
+                               LONG                  lInitialCount,
+                               LONG                  lMaximumCount,
+                               LPCSTR                lpName) {
+-  dxmt::Logger::warn("CreateSemaphore not implemented.");
+-  return nullptr;
++  (void)lpSemaphoreAttributes;
++  (void)lInitialCount;
++  (void)lMaximumCount;
++  (void)lpName;
++  static char present_semaphore;
++  return &present_semaphore;
+ }
+ 
+ inline BOOL ReleaseSemaphore(HANDLE hSemaphore,
+                              LONG   lReleaseCount,
+                              LPLONG lpPreviousCount) {
+-  dxmt::Logger::warn("ReleaseSemaphore not implemented.");
+-  return FALSE;
++  (void)hSemaphore;
++  (void)lReleaseCount;
++  if (lpPreviousCount)
++    *lpPreviousCount = 0;
++  return TRUE;
+ }
+ 
+ inline BOOL SetEvent(HANDLE hEvent) {
+@@ -88,8 +97,8 @@ inline BOOL SetEvent(HANDLE hEvent) {
+ }
+ 
+ inline BOOL CloseHandle(HANDLE hObject) {
+-  dxmt::Logger::warn("CloseHandle not implemented.");
+-  return FALSE;
++  (void)hObject;
++  return TRUE;
+ }
+ 
+ inline BOOL DuplicateHandle(HANDLE   hSourceProcessHandle,
+diff --git a/src/util/wsi_monitor_headless.cpp b/src/util/wsi_monitor_headless.cpp
+index 2aaa61c..57bed1a 100644
+--- a/src/util/wsi_monitor_headless.cpp
++++ b/src/util/wsi_monitor_headless.cpp
+@@ -9,28 +9,54 @@
+  */
+ 
+ #include "wsi_monitor.hpp"
++#include "wsi_host.hpp"
++
++#include <cwchar>
+ 
+ namespace dxmt::wsi {
+ 
+-HMONITOR getDefaultMonitor() {
+-  return nullptr;
++HMONITOR enumMonitors(uint32_t index) {
++  static auto host_monitor = host::find<host::Monitor>("dxmt_host_monitor");
++  return host_monitor ? (HMONITOR)host_monitor(index) : nullptr;
+ }
+ 
+-HMONITOR enumMonitors(uint32_t index) {
+-  return nullptr;
++HMONITOR getDefaultMonitor() {
++  return enumMonitors(0);
+ }
+ 
+ bool getDisplayName(HMONITOR hMonitor, WCHAR (&Name)[32]) {
+-  return false;
++  static auto host_monitor_number = host::find<host::MonitorNumber>("dxmt_host_monitor_number");
++  int number = host_monitor_number ? host_monitor_number(hMonitor) : 0;
++  if (number <= 0)
++    return false;
++  std::swprintf(Name, 32, L"\\\\.\\DISPLAY%d", number);
++  return true;
+ }
+ 
+ bool getDesktopCoordinates(HMONITOR hMonitor, RECT *pRect) {
+-  return false;
++  static auto host_monitor_rect = host::find<host::MonitorRect>("dxmt_host_monitor_rect");
++  int32_t rect[4];
++  if (!host_monitor_rect || !host_monitor_rect(hMonitor, rect))
++    return false;
++  pRect->left = rect[0];
++  pRect->top = rect[1];
++  pRect->right = rect[2];
++  pRect->bottom = rect[3];
++  return true;
+ }
+ 
+ static inline bool retrieveDisplayMode(HMONITOR hMonitor, DWORD modeNumber,
+                                        WsiMode *pMode) {
+-  return false;
++  static auto host_monitor_mode = host::find<host::MonitorMode>("dxmt_host_monitor_mode");
++  uint32_t width, height, hertz;
++  if (!host_monitor_mode || !host_monitor_mode(hMonitor, modeNumber, &width, &height, &hertz))
++    return false;
++  pMode->width = width;
++  pMode->height = height;
++  pMode->refreshRate = WsiRational{hertz, 1};
++  pMode->bitsPerPixel = 32;
++  pMode->interlaced = false;
++  return true;
+ }
+ 
+ bool getDisplayMode(HMONITOR hMonitor, uint32_t modeNumber, WsiMode *pMode) {
+diff --git a/src/util/wsi_window_headless.cpp b/src/util/wsi_window_headless.cpp
+index 382e150..2b45ba8 100644
+--- a/src/util/wsi_window_headless.cpp
++++ b/src/util/wsi_window_headless.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "wsi_window.hpp"
+ #include "wsi_monitor.hpp"
++#include "wsi_host.hpp"
+ 
+ #include "util_string.hpp"
+ #include "log/log.hpp"
+@@ -17,11 +18,17 @@
+ namespace dxmt::wsi {
+ 
+ void getWindowSize(HWND hWindow, uint32_t *pWidth, uint32_t *pHeight) {
++  static auto host_window_size = host::find<host::WindowSize>("dxmt_host_window_size");
++  uint32_t width = 1024;
++  uint32_t height = 1024;
++  if (host_window_size)
++    host_window_size(hWindow, &width, &height);
++
+   if (pWidth)
+-    *pWidth = 1024;
++    *pWidth = width;
+ 
+   if (pHeight)
+-    *pHeight = 1024;
++    *pHeight = height;
+ }
+ 
+ void resizeWindow(HWND hWindow, DXMTWindowState *pState, uint32_t width,
+@@ -48,7 +55,8 @@ bool restoreDisplayMode(HMONITOR hMonitor) {
+ }
+ 
+ HMONITOR getWindowMonitor(HWND hWindow) {
+-  return 0;
++  static auto host_window_monitor = host::find<host::WindowMonitor>("dxmt_host_window_monitor");
++  return host_window_monitor ? (HMONITOR)host_window_monitor(hWindow) : 0;
+ }
+ 
+ bool isWindow(HWND hWindow) { return true; }
+diff --git a/src/winemetal/Metal.hpp b/src/winemetal/Metal.hpp
+index 8224a0c..8eb4650 100644
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -1161,6 +1161,7 @@ InitializeRenderPipelineInfo(WMTRenderPipelineInfo &info) {
+   info.num_binary_archives_for_lookup = 0;
+   info.fail_on_binary_archive_miss = false;
+   info.support_indirect_command_buffers = false;
++  info.record_pipeline = false;
+ }
+ 
+ inline void
+@@ -1171,6 +1172,7 @@ InitializeComputePipelineInfo(WMTComputePipelineInfo &info) {
+   info.num_binary_archives_for_lookup = 0;
+   info.fail_on_binary_archive_miss = false;
+   info.tgsize_is_multiple_of_sgwidth = false;
++  info.record_pipeline = false;
+   info.immutable_buffers = 0;
+   info.support_indirect_command_buffers = false;
+ }
 diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
 index f5a36e7..6c1f4f8 100644
 --- a/src/winemetal/unix/cache.c
@@ -123,12 +1135,14 @@ index f5a36e7..6c1f4f8 100644
    params->ret_success = [MTLGetShaderCachePath() isEqualToString:resolved_path];
    [path release];
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 2776e47..9eeb680 100644
+index 2776e47..216dde8 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
-@@ -1,14 +1,42 @@
+@@ -1,18 +1,84 @@
  #include <stdatomic.h>
++#include <stdio.h>
  #include <dlfcn.h>
++#include <pthread.h>
 +#include <TargetConditionals.h>
 +#if TARGET_OS_IOS
 +#import <UIKit/UIKit.h>
@@ -170,7 +1184,132 @@ index 2776e47..9eeb680 100644
  #define WINEMETAL_API
  #include "../winemetal_thunks.h"
  #include "../airconv_thunks.h"
-@@ -1296,7 +1324,11 @@ _MTLTexture_replaceRegion(void *obj) {
+ 
++// Metal on iOS 27 can fail to serialize a binary archive that was loaded from disk and had pipelines
++// added since ("missing 'vertex' stage in pipeline no. N"). Every descriptor created through the
++// archive is kept here so serialization can fall back to a fresh archive built from all of them.
++static pthread_mutex_t g_archive_lock = PTHREAD_MUTEX_INITIALIZER;
++static NSMutableArray *g_archive_render_descriptors;
++static NSMutableArray *g_archive_compute_descriptors;
++static id<MTLDevice> g_archive_device;
++
++static void
++record_archive_render_descriptor(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor) {
++  pthread_mutex_lock(&g_archive_lock);
++  if (!g_archive_device)
++    g_archive_device = [device retain];
++  if (!g_archive_render_descriptors)
++    g_archive_render_descriptors = [[NSMutableArray alloc] init];
++  MTLRenderPipelineDescriptor *clean = [descriptor copy];
++  clean.binaryArchives = nil;
++  [g_archive_render_descriptors addObject:clean];
++  [clean release];
++  pthread_mutex_unlock(&g_archive_lock);
++}
++
++static void
++record_archive_compute_descriptor(id<MTLDevice> device, MTLComputePipelineDescriptor *descriptor) {
++  pthread_mutex_lock(&g_archive_lock);
++  if (!g_archive_device)
++    g_archive_device = [device retain];
++  if (!g_archive_compute_descriptors)
++    g_archive_compute_descriptors = [[NSMutableArray alloc] init];
++  MTLComputePipelineDescriptor *clean = [descriptor copy];
++  clean.binaryArchives = nil;
++  [g_archive_compute_descriptors addObject:clean];
++  [clean release];
++  pthread_mutex_unlock(&g_archive_lock);
++}
++
+ typedef int NTSTATUS;
+ #define STATUS_SUCCESS 0
+ #define STATUS_UNSUCCESSFUL 0xC0000001
+@@ -158,6 +224,15 @@ _MTLDevice_newBuffer(void *obj) {
+   id<MTLDevice> device = (id<MTLDevice>)params->device;
+   struct WMTBufferInfo *info = params->info.ptr;
+   id<MTLBuffer> buffer;
++#if DXMT_TRACE
++  static _Atomic unsigned long long total_bytes, next_report = 128ull << 20;
++  unsigned long long total = atomic_fetch_add(&total_bytes, info->length) + info->length;
++  if (info->length >= (8ull << 20) || total >= atomic_load(&next_report)) {
++    fprintf(stderr, "[metal] buffer %llu MB %s (total %llu MB)\n", (unsigned long long)(info->length >> 20),
++            info->memory.ptr ? "placed" : "alloc", total >> 20);
++    atomic_store(&next_report, total + (128ull << 20));
++  }
++#endif
+   if (info->memory.ptr) {
+     buffer = [device newBufferWithBytesNoCopy:info->memory.ptr
+                                        length:info->length
+@@ -274,6 +349,17 @@ _MTLDevice_newTexture(void *obj) {
+   struct WMTTextureInfo *info = params->info.ptr;
+   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+   fill_texture_descriptor(desc, info);
++#if DXMT_TRACE
++  MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:desc];
++  static _Atomic unsigned long long total_bytes, next_report = 256ull << 20;
++  unsigned long long total = atomic_fetch_add(&total_bytes, sa.size) + sa.size;
++  if (sa.size >= (8ull << 20) || total >= atomic_load(&next_report)) {
++    fprintf(stderr, "[metal] texture %ux%u mips=%u array=%u pf=%d sample=%u size %llu MB (total %llu MB)\n",
++            info->width, info->height, info->mipmap_level_count, info->array_length, (int)info->pixel_format,
++            info->sample_count, (unsigned long long)(sa.size >> 20), total >> 20);
++    atomic_store(&next_report, total + (256ull << 20));
++  }
++#endif
+ 
+   id<MTLTexture> ret = [device newTextureWithDescriptor:desc];
+   params->ret = (obj_handle_t)ret;
+@@ -390,6 +476,8 @@ _MTLDevice_newComputePipelineState(void *obj) {
+   params->ret_pso =
+       (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
+   params->ret_error = (obj_handle_t)[err retain];
++  if (!err && (info->binary_archive_for_serialization || info->record_pipeline))
++    record_archive_compute_descriptor(device, descriptor);
+   if (!err && info->binary_archive_for_serialization) {
+     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
+                                                                                                       error:&err];
+@@ -575,6 +663,8 @@ _MTLDevice_newRenderPipelineState(void *obj) {
+                                                                                            reflection:nil
+                                                                                                 error:&err];
+   params->ret_error = (obj_handle_t)[err retain];
++  if (!err && (info->binary_archive_for_serialization || info->record_pipeline))
++    record_archive_render_descriptor((id<MTLDevice>)params->device, descriptor);
+   if (!err && info->binary_archive_for_serialization) {
+     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
+                                                                                                      error:&err];
+@@ -632,7 +722,14 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+ 
+   MTLPipelineOption options = MTLPipelineOptionNone;
+-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
++#if TARGET_OS_IOS
++  if (@available(iOS 18.0, *)) {
++    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
++      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
++                                                      count:info->num_binary_archives_for_lookup];
++    options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
++  }
++#elif __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+   if (@available(macOS 15, *)) {
+     if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+       descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+@@ -646,7 +743,15 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+                                                                                                reflection:nil
+                                                                                                     error:&err];
+   params->ret_error = (obj_handle_t)[err retain];
+-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
++#if TARGET_OS_IOS
++  if (@available(iOS 18.0, *)) {
++    if (!err && info->binary_archive_for_serialization) {
++      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
++          addMeshRenderPipelineFunctionsWithDescriptor:descriptor
++                                                 error:&err];
++    }
++  }
++#elif __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+   if (@available(macOS 15, *)) {
+     if (!err && info->binary_archive_for_serialization) {
+       [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
+@@ -1296,7 +1401,11 @@ _MTLTexture_replaceRegion(void *obj) {
  static NTSTATUS
  _MTLBuffer_didModifyRange(void *obj) {
    struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
@@ -182,17 +1321,27 @@ index 2776e47..9eeb680 100644
    return STATUS_SUCCESS;
  }
  
-@@ -1630,7 +1662,9 @@ _MetalLayer_setProps(void *obj) {
+@@ -1629,8 +1738,19 @@ _MetalLayer_setProps(void *obj) {
+     layer.device = (id<MTLDevice>)props->device;
      layer.opaque = props->opaque;
      layer.framebufferOnly = props->framebuffer_only;
++#if TARGET_OS_IOS
++    // The iOS host lays the view out over the screen with its own points-per-pixel scale. DXMT's drawable can be
++    // larger than the window (MetalFX upscaling), so derive the layer's pixel density from the drawable and the
++    // layer's bounds instead of using the stale scale captured at swapchain creation.
++    CGSize bounds = layer.bounds.size;
++    if (bounds.width > 0 && bounds.height > 0 && props->drawable_width > 0)
++      layer.contentsScale = props->drawable_width / bounds.width;
++    else
++      layer.contentsScale = props->contents_scale;
++#else
      layer.contentsScale = props->contents_scale;
-+#if !TARGET_OS_IOS
      layer.displaySyncEnabled = props->display_sync_enabled;
 +#endif
      layer.drawableSize = CGSizeMake(props->drawable_width, props->drawable_height);
      layer.pixelFormat = to_metal_pixel_format(props->pixel_format);
    });
-@@ -1646,7 +1680,9 @@ _MetalLayer_getProps(void *obj) {
+@@ -1646,7 +1766,9 @@ _MetalLayer_getProps(void *obj) {
    props->opaque = layer.opaque;
    props->framebuffer_only = layer.framebufferOnly;
    props->contents_scale = layer.contentsScale;
@@ -202,7 +1351,7 @@ index 2776e47..9eeb680 100644
    props->drawable_height = layer.drawableSize.height;
    props->drawable_width = layer.drawableSize.width;
    props->pixel_format = layer.pixelFormat;
-@@ -1852,12 +1888,18 @@ _MTLCommandEncoder_setLabel(void *args) {
+@@ -1852,12 +1974,18 @@ _MTLCommandEncoder_setLabel(void *args) {
    return STATUS_SUCCESS;
  }
  
@@ -227,7 +1376,7 @@ index 2776e47..9eeb680 100644
  
  static NTSTATUS
  thunk_SM50GetArgumentsInfo(void *args) {
-@@ -2326,6 +2368,7 @@ typedef struct icc_XYZ_t {
+@@ -2326,6 +2454,7 @@ typedef struct icc_XYZ_t {
    int32_t z;
  } icc_XYZ_t;
  
@@ -235,7 +1384,7 @@ index 2776e47..9eeb680 100644
  bool
  GetChromaticity_xy(ColorSyncProfileRef profile, CFStringRef tag, float *out_x, float *out_y) {
    CFDataRef tag_data = ColorSyncProfileCopyTag(profile, tag);
-@@ -2362,7 +2405,9 @@ GetDisplayColorGamut(ColorSyncProfileRef profile, struct WMTDisplayDescription *
+@@ -2362,7 +2491,9 @@ GetDisplayColorGamut(ColorSyncProfileRef profile, struct WMTDisplayDescription *
               profile, kColorSyncSigBlueColorantTag, &desc_out->blue_primaries[0], &desc_out->blue_primaries[1]
           );
  }
@@ -245,7 +1394,7 @@ index 2776e47..9eeb680 100644
  NSScreen *
  GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
    for (NSScreen *screen in [NSScreen screens]) {
-@@ -2373,12 +2418,27 @@ GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
+@@ -2373,12 +2504,27 @@ GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
    }
    return nil;
  }
@@ -274,7 +1423,7 @@ index 2776e47..9eeb680 100644
    ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
    ColorSyncProfileRef fallback = NULL;
    if (!profile || !GetDisplayColorGamut(profile, desc_out)) {
-@@ -2404,6 +2464,7 @@ _WMTGetDisplayDescription(void *obj) {
+@@ -2404,6 +2550,7 @@ _WMTGetDisplayDescription(void *obj) {
      CFRelease(profile);
    if (fallback)
      CFRelease(fallback);
@@ -282,7 +1431,7 @@ index 2776e47..9eeb680 100644
    return STATUS_SUCCESS;
  }
  
-@@ -2423,6 +2484,7 @@ _MetalLayer_getEDRValue(void *obj) {
+@@ -2423,6 +2570,7 @@ _MetalLayer_getEDRValue(void *obj) {
    value->maximum_edr_color_component_value = 1.0;
    value->maximum_potential_edr_color_component_value = 1.0;
  
@@ -290,7 +1439,7 @@ index 2776e47..9eeb680 100644
    if (![layer.delegate isKindOfClass:NSView.class])
      return STATUS_SUCCESS;
  
-@@ -2438,6 +2500,7 @@ _MetalLayer_getEDRValue(void *obj) {
+@@ -2438,6 +2586,7 @@ _MetalLayer_getEDRValue(void *obj) {
    value->maximum_edr_color_component_value =
        layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
    value->maximum_potential_edr_color_component_value = screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
@@ -298,7 +1447,7 @@ index 2776e47..9eeb680 100644
  
    return STATUS_SUCCESS;
  }
-@@ -2499,6 +2562,11 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
+@@ -2499,6 +2648,11 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
  
    @autoreleasepool {
    params->version = 0;
@@ -310,7 +1459,7 @@ index 2776e47..9eeb680 100644
    if (![layer.delegate isKindOfClass:NSView.class])
      return STATUS_SUCCESS;
  
-@@ -2520,6 +2588,7 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
+@@ -2520,6 +2674,7 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
        layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
    params->edr_value.maximum_potential_edr_color_component_value =
        screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
@@ -318,7 +1467,7 @@ index 2776e47..9eeb680 100644
    }
  
    return STATUS_SUCCESS;
-@@ -2656,8 +2725,10 @@ static NTSTATUS
+@@ -2656,8 +2811,10 @@ static NTSTATUS
  _MTLBuffer_updateContents(void *obj) {
    struct unixcall_mtlbuffer_updatecontents *params = obj;
    memcpy((void *)((char *)[(id<MTLBuffer>)params->buffer contents] + params->offset), params->data.ptr, params->length);
@@ -329,8 +1478,111 @@ index 2776e47..9eeb680 100644
    return STATUS_SUCCESS;
  }
  
+@@ -2700,7 +2857,55 @@ _MTLBinaryArchive_serialize(void *obj) {
+   NSURL *url = [[NSURL alloc] initFileURLWithPath:path_str];
+   NSError *err = NULL;
+   [(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err];
+-  params->ret_error = (obj_handle_t)[err retain];
++  err = [err retain];
++  if (err && g_archive_device) {
++    // A loaded archive refuses to serialize once new pipelines were added; write a fresh archive
++    // with every pipeline this run used instead, so the next launch starts from a warm archive.
++    pthread_mutex_lock(&g_archive_lock);
++    NSArray *render_descs = g_archive_render_descriptors ? [g_archive_render_descriptors copy] : nil;
++    NSArray *compute_descs = g_archive_compute_descriptors ? [g_archive_compute_descriptors copy] : nil;
++    pthread_mutex_unlock(&g_archive_lock);
++    fprintf(stderr, "[dxmt] Metal pipeline archive: loaded archive failed to serialize; rebuilding with %lu render and %lu compute pipelines\n",
++            (unsigned long)render_descs.count, (unsigned long)compute_descs.count);
++    fflush(stderr);
++    NSError *fallback_err = NULL;
++    MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
++    id<MTLBinaryArchive> fresh = [g_archive_device newBinaryArchiveWithDescriptor:desc error:&fallback_err];
++    [desc release];
++    BOOL rebuilt = NO;
++    if (fresh && !fallback_err) {
++      for (MTLRenderPipelineDescriptor *d in render_descs) {
++        if (![fresh addRenderPipelineFunctionsWithDescriptor:d error:&fallback_err] || fallback_err)
++          break;
++      }
++      if (!fallback_err) {
++        for (MTLComputePipelineDescriptor *d in compute_descs) {
++          if (![fresh addComputePipelineFunctionsWithDescriptor:d error:&fallback_err] || fallback_err)
++            break;
++        }
++      }
++      if (!fallback_err && [fresh serializeToURL:url error:&fallback_err] && !fallback_err)
++        rebuilt = YES;
++    }
++    fprintf(stderr, "[dxmt] Metal pipeline archive rebuild %s%s%s\n", rebuilt ? "succeeded" : "failed",
++            fallback_err ? ": " : "",
++            fallback_err ? fallback_err.localizedDescription.UTF8String : "");
++    fflush(stderr);
++    if (render_descs)
++      [render_descs release];
++    if (compute_descs)
++      [compute_descs release];
++    if (fallback_err) {
++      [err release];
++      err = [fallback_err retain];
++    } else if (rebuilt) {
++      [err release];
++      err = NULL;
++    }
++    if (fresh)
++      [fresh release];
++  }
++  params->ret_error = (obj_handle_t)err;
+   [url release];
+   [path_str release];
+   return STATUS_SUCCESS;
+@@ -2935,7 +3140,14 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
+   descriptor.tileFunction = (id<MTLFunction>)info->tile_function;
+ 
+   MTLPipelineOption options = MTLPipelineOptionNone;
+-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
++#if TARGET_OS_IOS
++  if (@available(iOS 18.0, *)) {
++    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
++      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
++                                                      count:info->num_binary_archives_for_lookup];
++    options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
++  }
++#elif __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+   if (@available(macOS 15, *)) {
+     if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+       descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+@@ -3020,6 +3232,13 @@ _MTLDevice_newHeap(void *obj) {
+   struct unixcall_mtldevice_newheap *params = obj;
+   id<MTLDevice> device = (id<MTLDevice>)params->device;
+   struct WMTHeapInfo const *info = params->info.ptr;
++#if DXMT_TRACE
++  static _Atomic unsigned long long total_bytes;
++  unsigned long long total = atomic_fetch_add(&total_bytes, info->size) + info->size;
++  fprintf(stderr, "[metal] newHeap %llu MB (total %llu MB, type %d, options %llx)\n",
++          (unsigned long long)(info->size >> 20), total >> 20, (int)info->type,
++          (unsigned long long)info->options);
++#endif
+   MTLHeapDescriptor *desc = [[MTLHeapDescriptor alloc] init];
+   desc.resourceOptions = (MTLResourceOptions)info->options;
+   desc.sparsePageSize = (MTLSparsePageSize)info->sparse_page_size;
+@@ -3062,6 +3281,15 @@ _MTLHeap_newBuffer(void *obj) {
+   struct unixcall_mtlheap_newbuffer *params = obj;
+   id<MTLHeap> heap = (id<MTLHeap>)params->heap;
+   struct WMTBufferInfo *info = params->info.ptr;
++#if DXMT_TRACE
++  static _Atomic unsigned long long total_bytes, next_report = 128ull << 20;
++  unsigned long long total = atomic_fetch_add(&total_bytes, info->length) + info->length;
++  if (info->length >= (8ull << 20) || total >= atomic_load(&next_report)) {
++    fprintf(stderr, "[metal] heap buffer %llu MB %s (total %llu MB)\n", (unsigned long long)(info->length >> 20),
++            info->memory.ptr ? "placed" : "alloc", total >> 20);
++    atomic_store(&next_report, total + (128ull << 20));
++  }
++#endif
+   id<MTLBuffer> buffer;
+   if (~params->offset == 0)
+     buffer = [heap newBufferWithLength:info->length options:(enum MTLResourceOptions)info->options];
 diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
-index 97fffc7..32e1fe8 100644
+index 97fffc7..b4030ba 100644
 --- a/src/winemetal/winemetal.h
 +++ b/src/winemetal/winemetal.h
 @@ -118,9 +118,15 @@ enum WMTResourceOptions : uint64_t {
@@ -352,3 +1604,276 @@ index 97fffc7..32e1fe8 100644
  
  struct WMTMemoryPointer {
    void *ptr;
+@@ -618,6 +624,7 @@ struct WMTComputePipelineInfo {
+   bool fail_on_binary_archive_miss;
+   bool support_indirect_command_buffers;
+   bool tgsize_is_multiple_of_sgwidth;
++  bool record_pipeline;
+   uint32_t immutable_buffers;
+ };
+ 
+@@ -828,7 +835,8 @@ struct WMTRenderPipelineInfo {
+   uint8_t num_binary_archives_for_lookup;
+   bool fail_on_binary_archive_miss;
+   bool support_indirect_command_buffers;
+-  uint8_t padding[5];
++  bool record_pipeline;
++  uint8_t padding[4];
+ };
+ 
+ struct WMTMeshRenderPipelineInfo {
+diff --git a/build-ios.sh b/build-ios.sh
+new file mode 100755
+index 0000000..3854e44
+--- /dev/null
++++ b/build-ios.sh
+@@ -0,0 +1,202 @@
++#!/usr/bin/env bash
++# Build DXMT's native D3D11/DXGI frontend and Metal layer as an arm64 iOS
++# static archive from the Linux xtool SDK. Consumes third_party/llvm-ios-install
++# and resources/dxmt-generated-ios (the one-time macOS Metal header output).
++set -euo pipefail
++root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
++dxmt=${DXMT_SRC:-$root/third_party/dxmt}
++build=${DXMT_IOS_BUILD:-$root/build/ios/dxmt-ios-build}
++llvm=${LLVM_IOS_INSTALL:-$root/third_party/llvm-ios-install}
++headers=${DXMT_IOS_HEADERS:-$root/resources/dxmt-generated-ios}
++jobs=${JOBS:-$(nproc)}
++trace=${DXMT_TRACE:-0}
++
++[ -f "$dxmt/src/winemetal/unix/winemetal_unix.c" ] || { echo "missing DXMT source at $dxmt" >&2; exit 1; }
++[ -f "$llvm/include/llvm/IR/Module.h" ] || { echo "missing LLVM iOS install at $llvm (run scripts/build_llvm_ios.sh)" >&2; exit 1; }
++for h in air_msad.h air_samplepos.h air_tessellation.h dxmt_command.h; do
++    [ -f "$headers/$h" ] || { echo "missing $headers/$h (generate with scripts/gen_dxmt_metal_headers.sh)" >&2; exit 1; }
++done
++
++sdk=${IOS_SDK:-$(ls -d "$HOME"/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS*.sdk | sort | tail -1)}
++target=arm64-apple-ios18.0
++mkdir -p "$build"
++build=$(cd "$build" && pwd -P)
++dxmt=$(cd "$dxmt" && pwd -P)
++llvm=$(cd "$llvm" && pwd -P)
++headers=$(cd "$headers" && pwd -P)
++
++version_value=$(git -c safe.directory="$dxmt" -C "$dxmt" rev-parse --short HEAD 2>/dev/null || echo unknown)
++version_file="$build/version.h"
++version_content="#pragma once
++#define DXMT_VERSION \"$version_value\""
++if [ ! -f "$version_file" ] || [ "$(cat "$version_file")" != "$version_content" ]; then
++    printf '%s\n' "$version_content" > "$version_file"
++    rm -f "$build/obj/dxmt/dxmt_info.o"
++fi
++
++common="-target $target -isysroot $sdk -O2 -g -DNDEBUG -fblocks -Wno-error -Wno-unused-parameter \
++-Wno-missing-field-initializers -Wno-cast-function-type -Wno-unused-private-field \
++-Wno-microsoft-exception-spec -Wno-extern-c-compat -Wno-unused-const-variable \
++-Wno-missing-braces -Wimplicit-fallthrough -DNOMINMAX -D_WIN32_WINNT=0xa00 \
++-DDXMT_PAGE_SIZE=4096 -DDXMT_IOS=1 -DDXMT_NATIVE=1 -DDXMT_TRACE=$trace \
++-fmacro-prefix-map=$dxmt/="
++inc="-I$dxmt/include -I$dxmt/libs -I$dxmt/include/native/windows -I$dxmt/include/native/directx \
++-I$dxmt/src -I$dxmt/src/nativemetal -I$dxmt/src/winemetal -I$dxmt/src/airconv \
++-I$dxmt/src/util -I$dxmt/src/dxmt -I$dxmt/src/dxgi -I$dxmt/src/d3d11 -I$dxmt/src/d3d10 \
++-I$dxmt/src/winemetal/unix -I$dxmt/libs/DXBCParser -I$llvm/include -I$headers -I$build"
++
++cat > "$build/build.ninja" <<EOF
++ninja_required_version = 1.10
++rule c
++  command = clang $common $inc -std=c11 -c \$in -o \$out
++rule cxx
++  command = clang++ $common $inc -std=c++20 -c \$in -o \$out
++rule objc
++  command = clang $common $inc -x objective-c -std=c11 -c \$in -o \$out
++rule airconv
++  command = clang++ $common $inc -I$llvm/include -std=c++20 -fno-exceptions -fno-rtti -c \$in -o \$out
++rule dxbc
++  command = clang++ $common $inc -std=c++20 -fexceptions -c \$in -o \$out
++rule archive
++  command = rm -f \$out && llvm-ar rcs \$out \$in
++build version.h: phony
++EOF
++
++emit() { # rule source
++    local rule=$1 source=$2 rel=${2#*src/}
++    rel=${rel#*libs/}
++    rel=${rel#./}
++    local obj="obj/${rel//\//_}.o"
++    printf 'build %s: %s %s\n' "$obj" "$rule" "$source" >> "$build/build.ninja"
++    printf ' %s' "$obj"
++}
++
++objs=""
++emit_group() { # rule prefix files...
++    :
++}
++
++emit_list() { # rule prefix files...
++    local rule=$1 prefix=$2; shift 2
++    for f in "$@"; do
++        local rel=${f#*/}
++        rel=${rel//\//_}
++        local obj="obj/${prefix}/${rel%.c}.o"
++        obj=${obj%.cpp}
++        printf 'build %s: %s %s\n' "$obj" "$rule" "$f" >> "$build/build.ninja"
++        printf ' %s' "$obj"
++    done
++}
++
++util_c=("$dxmt/src/util/sha1/sha1.c")
++util_cpp=(
++    "$dxmt/src/util/util_env.cpp" "$dxmt/src/util/util_string.cpp" "$dxmt/src/util/util_bloom.cpp"
++    "$dxmt/src/util/util_md5.cpp" "$dxmt/src/util/thread.cpp"
++    "$dxmt/src/util/com/com_guid.cpp" "$dxmt/src/util/com/com_private_data.cpp"
++    "$dxmt/src/util/config/config.cpp" "$dxmt/src/util/log/log.cpp" "$dxmt/src/util/sha1/sha1_util.cpp"
++    "$dxmt/src/util/wsi_monitor_headless.cpp" "$dxmt/src/util/wsi_window_headless.cpp"
++    "$dxmt/src/util/wsi_platform_darwin.cpp"
++)
++dxbc_cpp=(
++    "$dxmt/libs/DXBCParser/DXBCUtils.cpp" "$dxmt/libs/DXBCParser/BlobContainer.cpp"
++    "$dxmt/libs/DXBCParser/ShaderBinary.cpp"
++)
++airconv_cpp=(
++    "$dxmt/src/airconv/airconv_context.cpp" "$dxmt/src/airconv/air_type.cpp"
++    "$dxmt/src/airconv/air_signature.cpp" "$dxmt/src/airconv/dxbc_binding_sm50.cpp"
++    "$dxmt/src/airconv/dxbc_binding_rootsig.cpp" "$dxmt/src/airconv/dxbc_converter.cpp"
++    "$dxmt/src/airconv/dxbc_converter_gs.cpp" "$dxmt/src/airconv/dxbc_converter_ts.cpp"
++    "$dxmt/src/airconv/dxbc_converter_basicblock.cpp" "$dxmt/src/airconv/dxbc_converter_cfg.cpp"
++    "$dxmt/src/airconv/dxbc_instructions.cpp" "$dxmt/src/airconv/dxbc_signature.cpp"
++    "$dxmt/src/airconv/dxil_converter.cpp" "$dxmt/src/airconv/dxil_metadata.cpp"
++    "$dxmt/src/airconv/dxil_metadata_reader.cpp" "$dxmt/src/airconv/metallib_writer.cpp"
++    "$dxmt/src/airconv/nt/air_builder.cpp" "$dxmt/src/airconv/nt/air_vertex_puller.cpp"
++    "$dxmt/src/airconv/nt/dxbc_converter_base.cpp" "$dxmt/src/airconv/nt/dxbc_io_helper.cpp"
++    "$dxmt/src/airconv/nt/dxil_converter_base.cpp" "$dxmt/src/airconv/transforms/lower_16bit_texread.cpp"
++    "$dxmt/src/airconv/transforms/simdgroup_implicit_membarrier.cpp"
++)
++winemetal_c=("$dxmt/src/winemetal/winemetal_thunks.c")
++winemetal_objc=("$dxmt/src/winemetal/unix/winemetal_unix.c" "$dxmt/src/winemetal/unix/cache.c")
++dxmt_cpp=(
++    "$dxmt/src/dxmt/dxmt_format.cpp" "$dxmt/src/dxmt/dxmt_names.cpp"
++    "$dxmt/src/dxmt/dxmt_command_queue.cpp" "$dxmt/src/dxmt/dxmt_command.cpp"
++    "$dxmt/src/dxmt/dxmt_capture.cpp" "$dxmt/src/dxmt/dxmt_info.cpp" "$dxmt/src/dxmt/dxmt_device.cpp"
++    "$dxmt/src/dxmt/dxmt_buffer.cpp" "$dxmt/src/dxmt/dxmt_texture.cpp" "$dxmt/src/dxmt/dxmt_context.cpp"
++    "$dxmt/src/dxmt/dxmt_dynamic.cpp" "$dxmt/src/dxmt/dxmt_staging.cpp" "$dxmt/src/dxmt/dxmt_hud_state.cpp"
++    "$dxmt/src/dxmt/dxmt_allocation.cpp" "$dxmt/src/dxmt/dxmt_presenter.cpp" "$dxmt/src/dxmt/dxmt_sampler.cpp"
++    "$dxmt/src/dxmt/dxmt_resource_initializer.cpp" "$dxmt/src/dxmt/dxmt_shader_cache.cpp"
++    "$dxmt/src/dxmt/dxmt_scaler.cpp" "$dxmt/src/dxmt/dxmt_subresource.cpp" "$dxmt/src/dxmt/dxmt_deptrack.cpp"
++    "$dxmt/src/dxmt/dxmt_counter.cpp" "$dxmt/src/dxmt/dxmt_fence.cpp" "$dxmt/src/dxmt/dxmt_keyed_mutex.cpp"
++)
++ dxgi_cpp=(
++     "$dxmt/src/dxgi/dxgi_adapter.cpp" "$dxmt/src/dxgi/dxgi_factory.cpp" "$dxmt/src/dxgi/dxgi_output.cpp"
++     "$dxmt/src/dxgi/dxgi_options.cpp" "$dxmt/src/dxgi/dxgi.cpp"
++ )
++ d3d10core_cpp=("$dxmt/src/d3d10/d3d10core.cpp")
++ d3d11_cpp=(
++    "$dxmt/src/d3d11/d3d11_class_linkage.cpp" "$dxmt/src/d3d11/d3d11_device.cpp"
++    "$dxmt/src/d3d11/d3d11_input_layout.cpp" "$dxmt/src/d3d11/d3d11_inspection.cpp"
++    "$dxmt/src/d3d11/d3d11_query.cpp" "$dxmt/src/d3d11/d3d11_shader.cpp"
++    "$dxmt/src/d3d11/d3d11_state_object.cpp" "$dxmt/src/d3d11/d3d11_swapchain.cpp"
++    "$dxmt/src/d3d11/d3d11_texture.cpp" "$dxmt/src/d3d11/d3d11_buffer.cpp" "$dxmt/src/d3d11/d3d11.cpp"
++    "$dxmt/src/d3d11/d3d11_resource_helper.cpp" "$dxmt/src/d3d11/d3d11_resource_view_helper.cpp"
++    "$dxmt/src/d3d11/d3d11_texture_device.cpp" "$dxmt/src/d3d11/d3d11_texture_linear.cpp"
++    "$dxmt/src/d3d11/d3d11_texture_dynamic.cpp" "$dxmt/src/d3d11/d3d11_resource_staging.cpp"
++    "$dxmt/src/d3d11/d3d11_pipeline.cpp" "$dxmt/src/d3d11/d3d11_pipeline_gs.cpp"
++    "$dxmt/src/d3d11/d3d11_pipeline_ts.cpp" "$dxmt/src/d3d11/d3d11_enumerable.cpp"
++    "$dxmt/src/d3d11/d3d11_pipeline_cache.cpp" "$dxmt/src/d3d11/d3d11_context_imm.cpp"
++    "$dxmt/src/d3d11/d3d11_context_def.cpp" "$dxmt/src/d3d11/d3d11_multithread.cpp"
++    "$dxmt/src/d3d11/d3d11_fence.cpp" "$dxmt/src/d3d11/d3d11_surface.cpp"
++    "$dxmt/src/d3d10/d3d10_buffer.cpp" "$dxmt/src/d3d10/d3d10_device.cpp"
++    "$dxmt/src/d3d10/d3d10_state_object.cpp" "$dxmt/src/d3d10/d3d10_texture.cpp"
++    "$dxmt/src/d3d10/d3d10_util.cpp" "$dxmt/src/d3d10/d3d10_view.cpp"
++)
++
++for f in "${util_c[@]}"; do
++    obj="obj/util/$(basename "${f%.c}").o"
++    printf 'build %s: c %s\n' "$obj" "$f" >> "$build/build.ninja"
++    objs+=" $obj"
++done
++add_cpp() { # rule prefix array...
++    local rule=$1 prefix=$2; shift 2
++    for f in "$@"; do
++        obj="obj/$prefix/$(basename "${f%.cpp}").o"
++        printf 'build %s: %s %s\n' "$obj" "$rule" "$f" >> "$build/build.ninja"
++        objs+=" $obj"
++    done
++}
++add_cpp cxx util "${util_cpp[@]}"
++add_cpp dxbc dxbc "${dxbc_cpp[@]}"
++add_cpp airconv airconv "${airconv_cpp[@]}"
++add_cpp cxx dxmt "${dxmt_cpp[@]}"
++ add_cpp cxx dxgi "${dxgi_cpp[@]}"
++ add_cpp cxx d3d11 "${d3d11_cpp[@]}"
++ add_cpp cxx d3d10 "${d3d10core_cpp[@]}"
++for f in "${winemetal_c[@]}"; do
++    obj="obj/winemetal/$(basename "${f%.c}").o"
++    printf 'build %s: c %s\n' "$obj" "$f" >> "$build/build.ninja"
++    objs+=" $obj"
++done
++for f in "${winemetal_objc[@]}"; do
++    obj="obj/winemetal/$(basename "${f%.c}").o"
++    printf 'build %s: objc %s\n' "$obj" "$f" >> "$build/build.ninja"
++    objs+=" $obj"
++done
++
++printf 'build libdxmt_ios.a: archive%s\n' "$objs" >> "$build/build.ninja"
++printf 'default libdxmt_ios.a\n' >> "$build/build.ninja"
++
++ninja -C "$build" -j "$jobs"
++
++{
++    echo "# LLVM 15 static archives for DXMT airconv, in upstream airconv/meson.build order"
++    for lib in LLVMPasses LLVMTarget LLVMObjCARCOpts LLVMCoroutines LLVMipo LLVMInstrumentation LLVMVectorize \
++        LLVMLinker LLVMIRReader LLVMAsmParser LLVMFrontendOpenMP LLVMScalarOpts LLVMInstCombine \
++        LLVMAggressiveInstCombine LLVMTransformUtils LLVMBitWriter LLVMAnalysis LLVMProfileData \
++        LLVMSymbolize LLVMDebugInfoPDB LLVMDebugInfoMSF LLVMDebugInfoDWARF LLVMObject LLVMTextAPI \
++        LLVMMCParser LLVMMC LLVMDebugInfoCodeView LLVMBitReader LLVMCore LLVMRemarks LLVMBitstreamReader \
++        LLVMBinaryFormat LLVMSupport LLVMDemangle; do
++        echo "$llvm/lib/lib$lib.a"
++    done
++} > "$build/link.txt"
++echo "DXMT iOS archive: $build/libdxmt_ios.a ($(stat -c%s "$build/libdxmt_ios.a") bytes)"
+diff --git a/src/util/wsi_host.hpp b/src/util/wsi_host.hpp
+new file mode 100644
+index 0000000..b72f2e7
+--- /dev/null
++++ b/src/util/wsi_host.hpp
+@@ -0,0 +1,41 @@
++/*
++ * Recomp-Framework: DXMT's native build has no window system of its own ("headless"). The program
++ * that loads it can stand in for one by exporting the functions below. Each is looked up by name
++ * when it is first needed; where the program doesn't have it, the headless answer is given.
++ *
++ * A window and a monitor are the HWND and HMONITOR the program itself uses. The functions that
++ * return int return 0 for a window or monitor they don't know.
++ */
++
++#pragma once
++
++#include <dlfcn.h>
++#include <cstdint>
++
++namespace dxmt::wsi::host {
++
++/* int dxmt_host_window_size(window, width, height): the size of what the window draws, in pixels */
++using WindowSize = int (*)(void *window, uint32_t *width, uint32_t *height);
++
++/* void *dxmt_host_window_monitor(window): the monitor the window is on */
++using WindowMonitor = void *(*)(void *window);
++
++/* void *dxmt_host_monitor(index): the monitors, the primary one first; NULL past the last */
++using Monitor = void *(*)(uint32_t index);
++
++/* int dxmt_host_monitor_number(monitor): 1 for the primary monitor, as in \\.\DISPLAY1 */
++using MonitorNumber = int (*)(void *monitor);
++
++/* int dxmt_host_monitor_rect(monitor, rect): left, top, right, bottom on the desktop, in pixels */
++using MonitorRect = int (*)(void *monitor, int32_t rect[4]);
++
++/* int dxmt_host_monitor_mode(monitor, number, width, height, hertz): the monitor's mode `number`
++ * counted from 0, or its current one for ENUM_CURRENT_SETTINGS and ENUM_REGISTRY_SETTINGS */
++using MonitorMode = int (*)(void *monitor, uint32_t number, uint32_t *width, uint32_t *height, uint32_t *hertz);
++
++template <typename Function>
++Function find(const char *name) {
++  return reinterpret_cast<Function>(dlsym(RTLD_DEFAULT, name));
++}
++
++} // namespace dxmt::wsi::host

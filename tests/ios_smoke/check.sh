@@ -8,9 +8,9 @@ make -j8 runtime >/dev/null
 make -j8 boot >/dev/null
 make -j8 app >/dev/null
 python3 ../../scripts/package_ipa.py \
-    --app build-ios/RyseSmoke.app \
-    --out build-ios/RyseSmoke.ipa >/dev/null
-bin=build-ios/RyseSmoke.app/RyseSmoke
+    --app ../../build/tests/ios_smoke/RyseSmoke.app \
+    --out ../../build/tests/ios_smoke/RyseSmoke.ipa >/dev/null
+bin=../../build/tests/ios_smoke/RyseSmoke.app/RyseSmoke
 file "$bin"
 llvm-objdump --macho --private-headers "$bin" | grep -q 'platform ios'
 python3 - "$bin" <<'PY'
@@ -19,5 +19,5 @@ from pathlib import Path
 p = Path(sys.argv[1])
 assert p.stat().st_mode & 0o111, "executable bit lost"
 PY
-unzip -l build-ios/RyseSmoke.ipa | grep -q 'Payload/RyseSmoke.app/RyseSmoke'
+unzip -l ../../build/tests/ios_smoke/RyseSmoke.ipa | grep -q 'Payload/RyseSmoke.app/RyseSmoke'
 echo "ios-smoke-ok"

@@ -8,6 +8,9 @@ on-device JITLess certificate, so xtool auth / Apple ID are never needed.
 Usage:
   livecontainer_push.py <ipa> --game <game-dir>
   livecontainer_push.py --data-only --bundle-id <id> --game <game-dir>
+  livecontainer_push.py --data-only --bundle-id <id>
+
+`resources/overlays/Ryse/` (user.cfg) is copied over Documents/Ryse after game data.
 """
 import argparse
 import datetime
@@ -87,8 +90,8 @@ def copy_file(src, dst, progress=None):
         progress(size, size)
 
 
-def copy_tree(src, dst):
-    """Recursively copy without preserving permissions/timestamps; skip files already present with the same size."""
+def copy_tree(src, dst, skip_same_size=True):
+    """Recursively copy without preserving permissions/timestamps; optionally skip files present with the same size."""
     os.makedirs(dst, exist_ok=True)
     total = 0
     skipped = 0
@@ -105,7 +108,7 @@ def copy_tree(src, dst):
                 os.symlink(os.readlink(in_path), out_path)
                 continue
             size = os.path.getsize(in_path)
-            if os.path.isfile(out_path) and os.path.getsize(out_path) == size:
+            if skip_same_size and os.path.isfile(out_path) and os.path.getsize(out_path) == size:
                 skipped += size
                 continue
             if size >= (64 << 20):
@@ -140,13 +143,17 @@ def find_app(extracted):
     raise SystemExit("IPA has no Payload/*.app")
 
 
-def sync_data(documents, game, env_file, env_kvs):
+def sync_data(documents, game, env_file, env_kvs, overlay):
     if game:
         if not os.path.isfile(os.path.join(game, "Bin64", "Ryse.exe")):
             raise SystemExit(f"no Bin64/Ryse.exe in {game}")
         game_dest = os.path.join(documents, "Ryse")
         print(f"Copying game data {game} -> {game_dest}", flush=True)
         copy_tree(game, game_dest)
+    if overlay and os.path.isdir(overlay):
+        game_dest = os.path.join(documents, "Ryse")
+        print(f"Applying overlay {overlay} -> {game_dest}", flush=True)
+        copy_tree(overlay, game_dest, skip_same_size=False)
     env_lines = []
     if env_file:
         with open(env_file) as f:
@@ -167,12 +174,14 @@ def current_documents(bundle_id):
         raise SystemExit(f"{bundle_id} has no LCDataUUID yet; launch it in LiveContainer once first")
     data_dir = os.path.join(MOUNT, "Data", "Application", data_uuid)
     for sub in ("Documents", "Library", "SystemData", "tmp"):
-        os.makedirs(os.path.join(data_dir, sub), exist_ok=True)
+        sub_path = os.path.join(data_dir, sub)
+        if not os.path.lexists(sub_path):
+            os.makedirs(sub_path, exist_ok=True)
     print(f"{bundle_id} -> container {data_uuid}", flush=True)
     return os.path.join(data_dir, "Documents")
 
 
-def install(ipa, game, env_file, env_kvs):
+def install(ipa, game, env_file, env_kvs, overlay):
     if not os.path.isfile(ipa):
         raise SystemExit(f"no IPA at {ipa}")
     apps_root = os.path.join(MOUNT, "Applications")
@@ -192,21 +201,45 @@ def install(ipa, game, env_file, env_kvs):
 
         dest_app = os.path.join(apps_root, bundle_id + ".app")
         old_lc_app_info = None
+        src_has_icons = any(name.startswith("AppIcon") and name.endswith(".png") for name in os.listdir(src_app))
         if os.path.isdir(dest_app):
             old_info_path = os.path.join(dest_app, "LCAppInfo.plist")
             if os.path.isfile(old_info_path):
                 old_lc_app_info = load_plist(old_info_path)
-            print(f"Replacing existing {bundle_id} bundle", flush=True)
-            shutil.rmtree(dest_app)
-
-        staging_app = os.path.join(apps_root, "." + bundle_id + ".app.staging")
-        if os.path.isdir(staging_app):
-            shutil.rmtree(staging_app)
-        print(f"Copying {src_app} -> {dest_app}", flush=True)
-        copy_tree(src_app, staging_app)
-        if os.path.isdir(dest_app):
-            shutil.rmtree(dest_app)
-        os.rename(staging_app, dest_app)
+            print(f"Updating existing {bundle_id} bundle in place", flush=True)
+            keep = {"LCAppInfo.plist"}
+            for name in os.listdir(dest_app):
+                if name.startswith("LCAppIcon"):
+                    keep.add(name)
+            for root_dir, dirs, files in os.walk(src_app):
+                rel = os.path.relpath(root_dir, src_app)
+                target_dir = dest_app if rel == "." else os.path.join(dest_app, rel)
+                os.makedirs(target_dir, exist_ok=True)
+                for name in files:
+                    copy_file(os.path.join(root_dir, name), os.path.join(target_dir, name))
+            for name in os.listdir(dest_app):
+                path = os.path.join(dest_app, name)
+                if name in keep:
+                    continue
+                if os.path.isdir(path) and not os.path.isdir(os.path.join(src_app, name)):
+                    shutil.rmtree(path)
+                elif os.path.isfile(path) and not os.path.exists(os.path.join(src_app, name)):
+                    os.unlink(path)
+            # LiveContainer caches the home-screen icon in LCAppIcon*.png; refresh it from the new bundle.
+            icon_source = os.path.join(src_app, "AppIcon60x60@3x.png")
+            if os.path.isfile(icon_source):
+                for name in os.listdir(dest_app):
+                    if name.startswith("LCAppIcon"):
+                        copy_file(icon_source, os.path.join(dest_app, name))
+        else:
+            staging_app = os.path.join(apps_root, "." + bundle_id + ".app.staging")
+            if os.path.isdir(staging_app):
+                shutil.rmtree(staging_app)
+            print(f"Copying {src_app} -> {dest_app}", flush=True)
+            copy_tree(src_app, staging_app)
+            if os.path.isdir(dest_app):
+                shutil.rmtree(dest_app)
+            os.rename(staging_app, dest_app)
         pkg_info = os.path.join(dest_app, "PkgInfo")
         if not os.path.exists(pkg_info):
             with open(pkg_info, "w") as f:
@@ -214,6 +247,12 @@ def install(ipa, game, env_file, env_kvs):
 
         if old_lc_app_info is not None:
             app_info = old_lc_app_info
+            if src_has_icons:
+                # A color cached from the pre-icon white placeholder makes LiveContainer's banner
+                # white text on white; drop it so LiveContainer recomputes the accent color from
+                # the refreshed LCAppIcon.
+                app_info.pop("cachedColor", None)
+                app_info.pop("cachedColorDark", None)
             data_uuid = app_info.get("LCDataUUID")
             print(f"Updating existing guest ({bundle_id}), data container {data_uuid}", flush=True)
         else:
@@ -247,7 +286,7 @@ def install(ipa, game, env_file, env_kvs):
             })
 
         documents = os.path.join(data_dir, "Documents")
-        sync_data(documents, game, env_file, env_kvs)
+        sync_data(documents, game, env_file, env_kvs, overlay)
 
         print(f"Installed {bundle_id} into LiveContainer")
         print(f"  app:       {dest_app}")
@@ -267,6 +306,10 @@ def main():
     parser.add_argument("--game", help="game directory copied to Documents/Ryse")
     parser.add_argument("--env", help="file of KEY=VALUE lines copied to Documents/userdata/env.txt")
     parser.add_argument("--env-kv", action="append", default=[])
+    parser.add_argument("--overlay",
+                        default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                             "resources", "overlays", "Ryse"),
+                        help="directory copied over Documents/Ryse after game data (default: %(default)s)")
     args = parser.parse_args()
     if not args.data_only and not args.ipa:
         parser.error("ipa is required unless --data-only is used")
@@ -277,9 +320,9 @@ def main():
     try:
         if args.data_only:
             documents = current_documents(args.bundle_id)
-            sync_data(documents, args.game, args.env, args.env_kv)
+            sync_data(documents, args.game, args.env, args.env_kv, args.overlay)
         else:
-            install(args.ipa, args.game, args.env, args.env_kv)
+            install(args.ipa, args.game, args.env, args.env_kv, args.overlay)
     finally:
         unmount_livecontainer()
 

@@ -1,7 +1,7 @@
-FW        = ../../framework
-BUILD     = build-ios
+FW        = ../../third_party/framework
+BUILD     = ../../build/tests/ios_smoke
 PLATFORM  = ios
-GAME_EXE  = orig.exe
+GAME_EXE  = ../../build/orig/Ryse.exe
 APP_NAME  = RyseSmoke
 APP_DISPLAY = Ryse Smoke
 BUNDLE_ID = local.ryse.smoke

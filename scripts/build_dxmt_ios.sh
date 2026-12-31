@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Build DXMT's native D3D11/DXGI frontend and Metal layer as an arm64 iOS
 # static archive from the Linux xtool SDK. Consumes third_party/llvm-ios-install
-# and dxmt-generated-ios (the one-time macOS Metal header output).
+# and resources/dxmt-generated-ios (the one-time macOS Metal header output).
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-dxmt=${DXMT_SRC:-$root/dxmt}
-build=${DXMT_IOS_BUILD:-$dxmt/build-ios}
+dxmt=${DXMT_SRC:-$root/third_party/dxmt}
+build=${DXMT_IOS_BUILD:-$root/build/ios/dxmt-ios-build}
 llvm=${LLVM_IOS_INSTALL:-$root/third_party/llvm-ios-install}
-headers=${DXMT_IOS_HEADERS:-$root/dxmt-generated-ios}
+headers=${DXMT_IOS_HEADERS:-$root/resources/dxmt-generated-ios}
 jobs=${JOBS:-$(nproc)}
+trace=${DXMT_TRACE:-0}
 
 [ -f "$dxmt/src/winemetal/unix/winemetal_unix.c" ] || { echo "missing DXMT source at $dxmt" >&2; exit 1; }
 [ -f "$llvm/include/llvm/IR/Module.h" ] || { echo "missing LLVM iOS install at $llvm (run scripts/build_llvm_ios.sh)" >&2; exit 1; }
@@ -33,11 +34,11 @@ if [ ! -f "$version_file" ] || [ "$(cat "$version_file")" != "$version_content" 
     rm -f "$build/obj/dxmt/dxmt_info.o"
 fi
 
-common="-target $target -isysroot $sdk -O2 -g -fblocks -Wno-error -Wno-unused-parameter \
+common="-target $target -isysroot $sdk -O2 -g -DNDEBUG -fblocks -Wno-error -Wno-unused-parameter \
 -Wno-missing-field-initializers -Wno-cast-function-type -Wno-unused-private-field \
 -Wno-microsoft-exception-spec -Wno-extern-c-compat -Wno-unused-const-variable \
 -Wno-missing-braces -Wimplicit-fallthrough -DNOMINMAX -D_WIN32_WINNT=0xa00 \
--DDXMT_PAGE_SIZE=4096 -DDXMT_IOS=1 -DDXMT_NATIVE=1 \
+-DDXMT_PAGE_SIZE=4096 -DDXMT_IOS=1 -DDXMT_NATIVE=1 -DDXMT_TRACE=$trace \
 -fmacro-prefix-map=$dxmt/="
 inc="-I$dxmt/include -I$dxmt/libs -I$dxmt/include/native/windows -I$dxmt/include/native/directx \
 -I$dxmt/src -I$dxmt/src/nativemetal -I$dxmt/src/winemetal -I$dxmt/src/airconv \

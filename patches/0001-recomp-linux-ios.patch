@@ -1,17 +1,18 @@
 diff --git a/dxmt/dxmt.mk b/dxmt/dxmt.mk
-index d6d66e5..ccfc2e6 100644
+index d6d66e5..2bcbc18 100644
 --- a/dxmt/dxmt.mk
 +++ b/dxmt/dxmt.mk
-@@ -9,7 +9,7 @@
+@@ -9,7 +9,8 @@
  #
  # DXMT is under the LGPL 2.1 (as FFmpeg is): an app carries its libraries as separate files with their licence,
  # and the source they were built from is the submodule's commit with the patch here.
 -DXMT_DIR   = $(FW)/third_party/dxmt
 +DXMT_DIR   ?= $(FW)/third_party/dxmt
++DXMT_TRACE ?= 0
  DXMT_BUILD = $(BUILD)/dxmt-build
  DXMT_STAGE = $(BUILD)/dxmt
  # DXMT's shader converter is built on LLVM 15's bitcode writer and no other version's. Homebrew's llvm@15 isn't kept
-@@ -23,6 +23,34 @@ DXMT_LLVM = $$(cd $(DXMT_LLVM_DIR) && pwd -P)/install
+@@ -23,6 +24,34 @@ DXMT_LLVM = $$(cd $(DXMT_LLVM_DIR) && pwd -P)/install
  # Like the runtime and KosmicKrisp, the libraries target the app's minimum macOS. Meson keeps these from the first
  # setup: remove $(DXMT_BUILD) after changing MACOS_MIN.
  DXMT_MIN = -mmacosx-version-min=$(MACOS_MIN)
@@ -32,7 +33,7 @@ index d6d66e5..ccfc2e6 100644
 +$(DXMT_ARCHIVE): $(DXMT_IOS_BUILD_SCRIPT)
 +	@test -f $(DXMT_DIR)/src/winemetal/unix/winemetal_unix.c || { echo "missing DXMT source at $(DXMT_DIR)" >&2; exit 1; }
 +	@mkdir -p $(DXMT_STAGE)
-+	DXMT_SRC="$(DXMT_DIR)" DXMT_IOS_BUILD="$(DXMT_IOS_BUILD)" LLVM_IOS_INSTALL="$(DXMT_IOS_LLVM)" DXMT_IOS_HEADERS="$(DXMT_IOS_HEADERS)" "$(DXMT_IOS_BUILD_SCRIPT)"
++	DXMT_SRC="$(DXMT_DIR)" DXMT_IOS_BUILD="$(DXMT_IOS_BUILD)" LLVM_IOS_INSTALL="$(DXMT_IOS_LLVM)" DXMT_IOS_HEADERS="$(DXMT_IOS_HEADERS)" DXMT_TRACE="$(DXMT_TRACE)" "$(DXMT_IOS_BUILD_SCRIPT)"
 +	cp "$(DXMT_IOS_BUILD)/libdxmt_ios.a" "$(DXMT_ARCHIVE)"
 +	cp "$(DXMT_IOS_BUILD)/link.txt" "$(DXMT_STAGE)/link.txt"
 +	printf 'dxmt %s\n' "$$(git -c safe.directory='$(DXMT_DIR)' -C '$(DXMT_DIR)' rev-parse HEAD 2>/dev/null || echo unknown)" > "$(DXMT_STAGE)/VERSION"
@@ -46,89 +47,416 @@ index d6d66e5..ccfc2e6 100644
  dxmt:
  	@test -f $(DXMT_DIR)/meson.build || git -C $(FW) submodule update --init third_party/dxmt
  	@test -f $(DXMT_DIR)/include/native/directx/d3d11.h || \
-@@ -56,3 +84,4 @@ dxmt:
+@@ -56,3 +85,4 @@ dxmt:
  	printf 'd3d11.dylib, dxgi.dylib, d3d10core.dylib, winemetal.dylib: DXMT (https://github.com/3Shain/dxmt), LGPL 2.1, see LICENSE-dxmt; built from the commit in VERSION with the patches in PATCHES.\nThey contain parts of LLVM (https://llvm.org), Apache-2.0 license with LLVM exceptions, see LICENSE-llvm.txt.\n' > $(DXMT_STAGE)/THIRD_PARTY.txt
  	@cat $(DXMT_STAGE)/VERSION
  .PHONY: dxmt
 +endif
+diff --git a/host/ios/app.m b/host/ios/app.m
+index 460d5a7..ff80836 100644
+--- a/host/ios/app.m
++++ b/host/ios/app.m
+@@ -3,12 +3,22 @@
+ // The app has one window, landscape only, whose root view holds the game's windows (window.m) on black.
+ #import <AVFAudio/AVFAudio.h>
+ #import <UIKit/UIKit.h>
++#if RT_TRACE
++#include <dlfcn.h>
++#endif
+ #include <pthread.h>
++#include <stdio.h>
+ #include <stdlib.h>
++#include <unistd.h>
+ #include "host/ios/app.h"
+ 
+ int host_game_main(int argc, char **argv);
+ 
++// Weak fallbacks for optional runtime hooks; the D3D11/DXMT backend provides strong implementations.
++__attribute__((weak)) void rt_memory_snapshot(const char *reason) { (void)reason; }
++__attribute__((weak)) void rt_fps_flush(void) {}
++__attribute__((weak)) void dxmt_pipeline_archive_flush(void) {}
++
+ // The host stack of the game's main thread: what the main thread of a macOS process gets, which is where a game's
+ // main() runs there.
+ #define GAME_STACK_SIZE (8u << 20)
+@@ -109,11 +119,91 @@ static void read_screen(UIScreen *screen) {
+ @interface HostAppDelegate : UIResponder <UIApplicationDelegate>
+ @end
+ @implementation HostAppDelegate
++#if RT_TRACE
++static int host_entitlement_bool(const char *key) {
++    static void *security;
++    static int available = -1;
++    if (available < 0) {
++        security = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
++        available = security != NULL;
++    }
++    if (!available)
++        return -1;
++    typedef CFTypeRef (*CreateFromSelf)(CFAllocatorRef);
++    typedef CFTypeRef (*CopyValue)(CFTypeRef, CFStringRef, CFErrorRef *);
++    CreateFromSelf create = (CreateFromSelf)dlsym(security, "SecTaskCreateFromSelf");
++    CopyValue copy = (CopyValue)dlsym(security, "SecTaskCopyValueForEntitlement");
++    if (!create || !copy)
++        return -1;
++    CFTypeRef task = create(NULL);
++    if (!task)
++        return -1;
++    CFStringRef name = CFStringCreateWithCString(NULL, key, kCFStringEncodingUTF8);
++    CFTypeRef value = copy(task, name, NULL);
++    CFRelease(name);
++    int result = 0;
++    if (value) {
++        if (CFGetTypeID(value) == CFBooleanGetTypeID())
++            result = CFBooleanGetValue((CFBooleanRef)value) ? 1 : 0;
++        else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
++            int number = 0;
++            if (CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &number))
++                result = number != 0;
++        }
++        CFRelease(value);
++    }
++    CFRelease(task);
++    return result;
++}
++#endif
+ - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
+-    // the game's sound plays with the ring switch off too, and stops other apps' music, as a game's does
+-    [AVAudioSession.sharedInstance setCategory:AVAudioSessionCategoryPlayback error:nil];
+-    [AVAudioSession.sharedInstance setActive:YES error:nil];
++    // the game's sound plays with the ring switch off too, and stops other apps' music, as a game's does.
++    // A short I/O buffer keeps controller and touch sound feedback tight.
++    AVAudioSession *session = AVAudioSession.sharedInstance;
++    [session setCategory:AVAudioSessionCategoryPlayback error:nil];
++    [session setPreferredSampleRate:48000 error:nil];
++    [session setPreferredIOBufferDuration:0.005 error:nil];
++    [session setActive:YES error:nil];
+     host_ios_restore_picked();
++#if RT_TRACE
++    dprintf(2, "[ios] proc bundle=%s lp_home=%s lc_home=%s home=%s incmem=%d extva=%d\n",
++            NSBundle.mainBundle.bundlePath.UTF8String, getenv("LP_HOME_PATH") ?: "-", getenv("LC_HOME_PATH") ?: "-",
++            NSHomeDirectory().UTF8String, host_entitlement_bool("com.apple.developer.kernel.increased-memory-limit"),
++            host_entitlement_bool("com.apple.developer.kernel.extended-virtual-addressing"));
++#endif
++    // The app's own log otherwise ends without a word when iOS terminates it; these tell which one happened.
++    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
++    for (NSString *name in @[ UIApplicationDidReceiveMemoryWarningNotification,
++                              UIApplicationWillResignActiveNotification,
++                              UIApplicationDidEnterBackgroundNotification,
++                              UIApplicationWillTerminateNotification ]) {
++        [center addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
++            dprintf(2, "[ios] %s\n", note.name.UTF8String);
++            if (rt_memory_snapshot)
++                rt_memory_snapshot(note.name.UTF8String);
++            // LiveContainer suspends or kills the process once it is in the background, so the compiled
++            // pipeline archive is saved here rather than during play (serializing stalls the game).
++            if ([note.name isEqualToString:UIApplicationDidEnterBackgroundNotification] ||
++                [note.name isEqualToString:UIApplicationWillTerminateNotification]) {
++                // A background task keeps iOS from suspending the process while the archive is
++                // written; without it a rebuild can be cut off mid-save on entering background.
++                UIBackgroundTaskIdentifier task = UIBackgroundTaskInvalid;
++                if ([note.name isEqualToString:UIApplicationDidEnterBackgroundNotification]) {
++                    task = [[UIApplication sharedApplication]
++                        beginBackgroundTaskWithName:@"SaveCaches"
++                                  expirationHandler:^{
++                                    dprintf(2, "[ios] cache save out of time\n");
++                                  }];
++                }
++                if (rt_fps_flush)
++                    rt_fps_flush();
++                if (dxmt_pipeline_archive_flush)
++                    dxmt_pipeline_archive_flush();
++                if (task != UIBackgroundTaskInvalid)
++                    [[UIApplication sharedApplication] endBackgroundTask:task];
++            }
++        }];
++    }
+     return YES;
+ }
+ - (UISceneConfiguration *)application:(UIApplication *)application
 diff --git a/host/ios/touch_controls.m b/host/ios/touch_controls.m
-index a2ce6ac..29080e0 100644
+index a2ce6ac..d6f876f 100644
 --- a/host/ios/touch_controls.m
 +++ b/host/ios/touch_controls.m
-@@ -7,7 +7,12 @@
+@@ -7,8 +7,10 @@
  #import <GameController/GameController.h>
  #import <Metal/Metal.h>
  #import <QuartzCore/CAMetalLayer.h>
-+#if __has_include(<TouchController/TouchController.h>)
- #import <TouchController/TouchController.h>
-+#define HAVE_TOUCH_CONTROLLER 1
-+#else
-+#define HAVE_TOUCH_CONTROLLER 0
-+#endif
+-#import <TouchController/TouchController.h>
  #import <UIKit/UIKit.h>
++#import <dlfcn.h>
++#import <objc/message.h>
++#import <objc/runtime.h>
  #include <stdlib.h>
  #include "host/ios/app.h"
-@@ -24,6 +29,7 @@ static BOOL touch_controls_wanted(void) {
  
- // ---------------- TouchController (iOS 26 and later) ----------------
- 
-+#if HAVE_TOUCH_CONTROLLER
- // A see-through layer over the game's windows that TouchController draws its controls into. A touch on a control is
- // the controls'; any other touch passes through to the game's window below.
- API_AVAILABLE(ios(26.0))
-@@ -165,6 +171,7 @@ API_AVAILABLE(ios(26.0))
+@@ -23,12 +25,30 @@ static BOOL touch_controls_wanted(void) {
  }
  
- @end
-+#endif
+ // ---------------- TouchController (iOS 26 and later) ----------------
++//
++// The SDK used for cross-builds can predate TouchController, so the framework is loaded at runtime and every call
++// goes through its Objective-C runtime name. A device without the framework (or one that doesn't support touch
++// controllers) keeps the GCVirtualController below.
++static int touch_controller_supported(void) {
++    static int supported = -1;
++    if (supported >= 0)
++        return supported;
++    supported = 0;
++    if (!NSClassFromString(@"TCTouchController")) {
++        dlopen("/System/Library/Frameworks/TouchController.framework/TouchController", RTLD_NOW | RTLD_GLOBAL);
++        if (!NSClassFromString(@"TCTouchController"))
++            dlopen("/System/Library/PrivateFrameworks/TouchController.framework/TouchController", RTLD_NOW | RTLD_GLOBAL);
++    }
++    Class cls = NSClassFromString(@"TCTouchController");
++    if (cls && ((BOOL (*)(id, SEL))objc_msgSend)(cls, sel_registerName("isSupported")))
++        supported = 1;
++    return supported;
++}
  
- // ---------------- showing them ----------------
+ // A see-through layer over the game's windows that TouchController draws its controls into. A touch on a control is
+ // the controls'; any other touch passes through to the game's window below.
+-API_AVAILABLE(ios(26.0))
+ @interface HostTouchControlsView : UIView
+-@property(nonatomic, strong) TCTouchController *controller;
++@property(nonatomic, strong) id controller;            // TCTouchController
+ @property(nonatomic, strong) id<MTLCommandQueue> queue;
+ @property(nonatomic, strong) CADisplayLink *display_link;
+ @property(nonatomic, strong) NSMutableArray *touch_slots;   // TouchController knows a touch by its index here
+@@ -44,6 +64,10 @@ API_AVAILABLE(ios(26.0))
+     self = [super initWithFrame:frame];
+     if (!self)
+         return nil;
++    Class descriptor_class = NSClassFromString(@"TCTouchControllerDescriptor");
++    Class controller_class = NSClassFromString(@"TCTouchController");
++    if (!descriptor_class || !controller_class)
++        return nil;
+     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+     CAMetalLayer *layer = (CAMetalLayer *)self.layer;
+     layer.device = device;
+@@ -56,29 +80,52 @@ API_AVAILABLE(ios(26.0))
+     for (NSUInteger slot = 0; slot < MAX_TOUCHES; slot++)
+         [self.touch_slots addObject:NSNull.null];
  
-@@ -174,10 +181,12 @@ static BOOL controls_shown;
+-    TCTouchControllerDescriptor *descriptor = [TCTouchControllerDescriptor new];
+-    descriptor.device = device;
+-    descriptor.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
+-    descriptor.depthAttachmentPixelFormat = MTLPixelFormatInvalid;
+-    descriptor.stencilAttachmentPixelFormat = MTLPixelFormatInvalid;
+-    descriptor.sampleCount = 1;
+-    self.controller = [[TCTouchController alloc] initWithDescriptor:descriptor];
++    id descriptor = ((id (*)(id, SEL))objc_msgSend)(
++        ((id (*)(id, SEL))objc_msgSend)(descriptor_class, sel_registerName("alloc")), sel_registerName("init"));
++    ((void (*)(id, SEL, id))objc_msgSend)(descriptor, sel_registerName("setDevice:"), device);
++    ((void (*)(id, SEL, NSInteger))objc_msgSend)(descriptor, sel_registerName("setColorPixelFormat:"),
++                                                 (NSInteger)MTLPixelFormatBGRA8Unorm);
++    ((void (*)(id, SEL, NSInteger))objc_msgSend)(descriptor, sel_registerName("setDepthAttachmentPixelFormat:"),
++                                                 (NSInteger)MTLPixelFormatInvalid);
++    ((void (*)(id, SEL, NSInteger))objc_msgSend)(descriptor, sel_registerName("setStencilAttachmentPixelFormat:"),
++                                                 (NSInteger)MTLPixelFormatInvalid);
++    ((void (*)(id, SEL, NSInteger))objc_msgSend)(descriptor, sel_registerName("setSampleCount:"), (NSInteger)1);
++    self.controller = ((id (*)(id, SEL, id))objc_msgSend)(
++        ((id (*)(id, SEL))objc_msgSend)(controller_class, sel_registerName("alloc")),
++        sel_registerName("initWithDescriptor:"), descriptor);
++    if (!self.controller)
++        return nil;
+ 
+     self.display_link = [CADisplayLink displayLinkWithTarget:self selector:@selector(draw)];
++    self.display_link.preferredFramesPerSecond = 60;
++    self.display_link.paused = YES;
+     [self.display_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+     return self;
+ }
+ 
+ // An Xbox-style layout: two sticks, a direction pad, four face buttons, shoulders, triggers, Menu and View.
+ - (void)layOutControls {
+-    NSArray<TCControlLabel *> *labels = @[
+-        TCControlLabel.leftThumbstick,     TCControlLabel.rightThumbstick,    TCControlLabel.directionPad,
+-        TCControlLabel.buttonA,            TCControlLabel.buttonB,            TCControlLabel.buttonX,
+-        TCControlLabel.buttonY,            TCControlLabel.buttonLeftShoulder, TCControlLabel.buttonRightShoulder,
+-        TCControlLabel.buttonLeftTrigger,  TCControlLabel.buttonRightTrigger, TCControlLabel.buttonMenu,
+-        TCControlLabel.buttonOptions,
+-    ];
+-    [self.controller automaticallyLayoutControlsForLabels:labels];
++    Class label_class = NSClassFromString(@"TCControlLabel");
++    if (!label_class)
++        return;
++    const char *names[] = {
++        "leftThumbstick",     "rightThumbstick",    "directionPad",
++        "buttonA",            "buttonB",            "buttonX",
++        "buttonY",            "buttonLeftShoulder", "buttonRightShoulder",
++        "buttonLeftTrigger",  "buttonRightTrigger", "buttonMenu",
++        "buttonOptions",
++    };
++    NSMutableArray *labels = [NSMutableArray arrayWithCapacity:sizeof names / sizeof names[0]];
++    for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
++        SEL label = sel_registerName(names[k]);
++        if ([label_class respondsToSelector:label]) {
++            id value = ((id (*)(id, SEL))objc_msgSend)(label_class, label);
++            if (value)
++                [labels addObject:value];
++        }
++    }
++    ((void (*)(id, SEL, id))objc_msgSend)(self.controller, sel_registerName("automaticallyLayoutControlsForLabels:"),
++                                         labels);
+ }
+ 
+ - (void)layoutSubviews {
+@@ -86,19 +133,21 @@ API_AVAILABLE(ios(26.0))
+     CGSize points = self.bounds.size;
+     CGFloat scale = self.window.screen.nativeScale ?: UIScreen.mainScreen.nativeScale;
+     CGSize pixels = CGSizeMake(points.width * scale, points.height * scale);
+-    if (CGSizeEqualToSize(points, self.controller.size))
++    CGSize current = ((CGSize (*)(id, SEL))objc_msgSend)(self.controller, sel_registerName("size"));
++    if (CGSizeEqualToSize(points, current))
+         return;
+     self.contentScaleFactor = scale;
+     ((CAMetalLayer *)self.layer).drawableSize = pixels;
+-    self.controller.size = points;
+-    self.controller.drawableSize = pixels;
++    ((void (*)(id, SEL, CGSize))objc_msgSend)(self.controller, sel_registerName("setSize:"), points);
++    ((void (*)(id, SEL, CGSize))objc_msgSend)(self.controller, sel_registerName("setDrawableSize:"), pixels);
+     [self layOutControls];
+ }
+ 
+ - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+-    if (self.hidden || ![self.controller controlAtPoint:point])
++    if (self.hidden)
+         return nil;
+-    return self;
++    id control = ((id (*)(id, SEL, CGPoint))objc_msgSend)(self.controller, sel_registerName("controlAtPoint:"), point);
++    return control ? self : nil;
+ }
+ 
+ - (NSInteger)slotForTouch:(UITouch *)touch claim:(BOOL)claim {
+@@ -118,7 +167,9 @@ API_AVAILABLE(ios(26.0))
+     for (UITouch *touch in touches) {
+         NSInteger slot = [self slotForTouch:touch claim:YES];
+         if (slot >= 0)
+-            [self.controller handleTouchBeganAtPoint:[touch locationInView:self] index:slot];
++            ((BOOL (*)(id, SEL, CGPoint, NSInteger))objc_msgSend)(self.controller,
++                                                                  sel_registerName("handleTouchBeganAtPoint:index:"),
++                                                                  [touch locationInView:self], slot);
+     }
+ }
+ 
+@@ -126,7 +177,9 @@ API_AVAILABLE(ios(26.0))
+     for (UITouch *touch in touches) {
+         NSInteger slot = [self slotForTouch:touch claim:NO];
+         if (slot >= 0)
+-            [self.controller handleTouchMovedAtPoint:[touch locationInView:self] index:slot];
++            ((BOOL (*)(id, SEL, CGPoint, NSInteger))objc_msgSend)(self.controller,
++                                                                  sel_registerName("handleTouchMovedAtPoint:index:"),
++                                                                  [touch locationInView:self], slot);
+     }
+ }
+ 
+@@ -135,7 +188,9 @@ API_AVAILABLE(ios(26.0))
+         NSInteger slot = [self slotForTouch:touch claim:NO];
+         if (slot < 0)
+             continue;
+-        [self.controller handleTouchEndedAtPoint:[touch locationInView:self] index:slot];
++        ((BOOL (*)(id, SEL, CGPoint, NSInteger))objc_msgSend)(self.controller,
++                                                              sel_registerName("handleTouchEndedAtPoint:index:"),
++                                                              [touch locationInView:self], slot);
+         self.touch_slots[(NSUInteger)slot] = NSNull.null;
+     }
+ }
+@@ -146,7 +201,8 @@ API_AVAILABLE(ios(26.0))
+ 
+ // Each display refresh: the controls, pressed or not, on a clear picture.
+ - (void)draw {
+-    if (self.hidden || self.controller.size.width <= 0)
++    CGSize size = ((CGSize (*)(id, SEL))objc_msgSend)(self.controller, sel_registerName("size"));
++    if (self.hidden || size.width <= 0)
+         return;
+     id<CAMetalDrawable> drawable = [(CAMetalLayer *)self.layer nextDrawable];
+     if (!drawable)
+@@ -158,7 +214,8 @@ API_AVAILABLE(ios(26.0))
+     pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+     id<MTLCommandBuffer> commands = [self.queue commandBuffer];
+     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+-    [self.controller renderUsingRenderCommandEncoder:encoder];
++    ((void (*)(id, SEL, id))objc_msgSend)(self.controller, sel_registerName("renderUsingRenderCommandEncoder:"),
++                                         encoder);
+     [encoder endEncoding];
+     [commands presentDrawable:drawable];
+     [commands commit];
+@@ -174,9 +231,9 @@ static BOOL controls_shown;
  
  // The controller the on-screen controls appear as.
  static GCController *on_screen_controller(void) {
-+#if HAVE_TOUCH_CONTROLLER
-     if (@available(iOS 26.0, *)) {
-         if (controls_view)
-             return ((HostTouchControlsView *)controls_view).controller.controller;
+-    if (@available(iOS 26.0, *)) {
+-        if (controls_view)
+-            return ((HostTouchControlsView *)controls_view).controller.controller;
++    if (controls_view) {
++        id controller = ((HostTouchControlsView *)controls_view).controller;
++        return ((id (*)(id, SEL))objc_msgSend)(controller, sel_registerName("controller"));
      }
-+#endif
      return virtual_controller.controller;
  }
- 
-@@ -193,6 +202,7 @@ static void show_controls(BOOL show) {
+@@ -193,16 +250,12 @@ static void show_controls(BOOL show) {
      if (show == controls_shown)
          return;
      controls_shown = show;
-+#if HAVE_TOUCH_CONTROLLER
-     if (@available(iOS 26.0, *)) {
-         if (controls_view) {
-             HostTouchControlsView *view = (HostTouchControlsView *)controls_view;
-@@ -204,6 +214,7 @@ static void show_controls(BOOL show) {
-             return;
-         }
+-    if (@available(iOS 26.0, *)) {
+-        if (controls_view) {
+-            HostTouchControlsView *view = (HostTouchControlsView *)controls_view;
+-            view.hidden = !show;
+-            if (show)
+-                [view.controller connect];
+-            else
+-                [view.controller disconnect];
+-            return;
+-        }
++    if (controls_view) {
++        HostTouchControlsView *view = (HostTouchControlsView *)controls_view;
++        view.hidden = !show;
++        view.display_link.paused = !show;
++        ((void (*)(id, SEL))objc_msgSend)(view.controller, sel_registerName(show ? "connect" : "disconnect"));
++        return;
      }
-+#endif
      if (show)
          [virtual_controller connectWithReplyHandler:nil];
-     else
-@@ -226,6 +237,7 @@ static GCVirtualController *make_virtual_controller(void) {
+@@ -226,10 +279,11 @@ static GCVirtualController *make_virtual_controller(void) {
  void host_ios_touch_controls_start(void) {
      if (!touch_controls_wanted())
          return;
-+#if HAVE_TOUCH_CONTROLLER
-     if (@available(iOS 26.0, *)) {
-         if (TCTouchController.isSupported) {
-             UIView *root = host_ios_root_controller().view;
-@@ -235,6 +247,7 @@ void host_ios_touch_controls_start(void) {
+-    if (@available(iOS 26.0, *)) {
+-        if (TCTouchController.isSupported) {
+-            UIView *root = host_ios_root_controller().view;
+-            controls_view = [[HostTouchControlsView alloc] initWithFrame:root.bounds];
++    if (touch_controller_supported()) {
++        UIView *root = host_ios_root_controller().view;
++        HostTouchControlsView *view = [[HostTouchControlsView alloc] initWithFrame:root.bounds];
++        if (view) {
++            controls_view = view;
+             controls_view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+             controls_view.hidden = YES;
              [root addSubview:controls_view];
-         }
-     }
-+#endif
-     if (!controls_view)
-         virtual_controller = make_virtual_controller();
-     NSNotificationCenter *notifications = NSNotificationCenter.defaultCenter;
+diff --git a/host/ios/window.m b/host/ios/window.m
+index 355a37d..e8b9093 100644
+--- a/host/ios/window.m
++++ b/host/ios/window.m
+@@ -77,8 +77,16 @@ static NSArray<HostView *> *shown_views(void) {
+     double width = self.pixelWidth * points_per_pixel;
+     double height = self.pixelHeight * points_per_pixel;
+     self.frame = CGRectMake((room.width - width) / 2, (room.height - height) / 2, width, height);
+-    layer.contentsScale = 1.0 / points_per_pixel;
+-    layer.drawableSize = CGSizeMake(self.pixelWidth, self.pixelHeight);
++    CGSize drawable = layer.drawableSize;
++    if (drawable.width > 0 && drawable.height > 0 &&
++        (drawable.width != self.pixelWidth || drawable.height != self.pixelHeight)) {
++        // A renderer owns the drawable and may size it independently of the runtime window (DXMT MetalFX renders at
++        // 2x the runtime size). Keep its drawable and give the layer a density that fills this view.
++        layer.contentsScale = drawable.width / self.bounds.size.width;
++    } else {
++        layer.contentsScale = 1.0 / points_per_pixel;
++        layer.drawableSize = CGSizeMake(self.pixelWidth, self.pixelHeight);
++    }
+ }
+ 
+ // ---- the mouse ----
 diff --git a/host/platform.mk b/host/platform.mk
 index 35a83ac..f8f8913 100644
 --- a/host/platform.mk
@@ -216,11 +544,713 @@ index dcbeac1..c2fb979 100644
  
  
  if __name__ == "__main__":
+diff --git a/win64/runtime/boot.c b/win64/runtime/boot.c
+index 492d3f5..bba3450 100644
+--- a/win64/runtime/boot.c
++++ b/win64/runtime/boot.c
+@@ -482,11 +482,42 @@ static int bundled_image(const char *argv0, char *out, size_t size) {
+     return 1;
+ }
+ 
++#ifdef HOST_IOS
++// KEY=VALUE lines in Documents/userdata/env.txt, the way livecontainer_push.py --env/--env-kv writes them.
++static void load_ios_env_file(void) {
++    const char *home = getenv("HOME");
++    if (!home)
++        return;
++    char path[PATH_MAX];
++    snprintf(path, sizeof path, "%s/Documents/userdata/env.txt", home);
++    FILE *file = fopen(path, "r");
++    if (!file)
++        return;
++    char line[1024];
++    while (fgets(line, sizeof line, file)) {
++        size_t length = strlen(line);
++        while (length && (line[length - 1] == '\n' || line[length - 1] == '\r'))
++            line[--length] = 0;
++        if (!length || line[0] == '#' || line[0] == ';')
++            continue;
++        char *equals = strchr(line, '=');
++        if (!equals)
++            continue;
++        *equals = 0;
++        setenv(line, equals + 1, 1);
++    }
++    fclose(file);
++}
++#endif
++
+ int main(int argc, char **argv) {
+ #ifdef __LLVM_INSTR_PROFILE_GENERATE
+     pgo_output();
+ #endif
+     rt_reexec_fixed_layout(argv);
++#ifdef HOST_IOS
++    load_ios_env_file();
++#endif
+     int dev_build = argc >= 3 && argv[1][0] != '-' && argv[1][0] != '+';
+     {   // keep a log file: stderr itself when launched from Finder or Steam, a copy next to the terminal otherwise
+         char log[PATH_MAX];
+@@ -524,6 +555,10 @@ int main(int argc, char **argv) {
+     }
+     setvbuf(stderr, NULL, _IONBF, 0);
+     rt_init();
++#if defined(HOST_IOS) && RT_TRACE
++    rt_log("[ios] proc lp_home=%s lc_home=%s home=%s\n", getenv("LP_HOME_PATH") ? getenv("LP_HOME_PATH") : "-",
++           getenv("LC_HOME_PATH") ? getenv("LC_HOME_PATH") : "-", getenv("HOME") ? getenv("HOME") : "-");
++#endif
+ 
+     char exe[PATH_MAX];
+     const char *dir;
+diff --git a/win64/runtime/files.c b/win64/runtime/files.c
+index 07a0b72..45aa275 100644
+--- a/win64/runtime/files.c
++++ b/win64/runtime/files.c
+@@ -116,7 +116,9 @@ static void paths_init(void) {
+         snprintf(g_data, sizeof g_data, "%s/Library/Application Support/%s", getenv("HOME") ? getenv("HOME") : "/tmp",
+                  rt_game.data_name);
+     mkdir_p(g_data);
++#if RT_TRACE
+     rt_log("[files] %s -> %s; other drives -> %s/<drive>\n", g_wdir, g_root, g_data);
++#endif
+ }
+ 
+ // Normalize a guest path to an absolute "X:\a\b" form (or pass a UNC/device path through).
+@@ -473,10 +475,19 @@ static void create_file(CPU *c, int wide) {
+     file->name = host;
+     file->close = file_close;
+     set_last_error(existed && (disposition == 2 || disposition == 4) ? ERR_ALREADY_EXISTS : 0);
++    uint64_t handle = h_new(file);
++#if RT_TRACE
++    if (win && strstr(win, ".pak"))
++        rt_log("[files] opened %s handle=0x%llx\n", win, (unsigned long long)handle);
++    if (win && (strstr(win, ".pak") || strstr(win, "fonts") || strstr(win, "default.xml")))
++        rt_log("[files] open path %s access=0x%x disp=%u flags=0x%x handle=0x%llx\n", win, access, disposition, flags,
++               (unsigned long long)handle);
++#endif
+     free(win);
+-    RET(h_new(file));
++    RET(handle);
+     return;
+ fail:
++    rt_log("[files] CreateFile failed: %s (host %s, errno %d)\n", win ? win : "(null)", host ? host : "(null)", errno);
+     free(host);
+     free(win);
+     RET(INVALID_HANDLE);
+@@ -554,8 +565,21 @@ static void rw_file(CPU *c, int is_write) {
+         }
+     }
+     int64_t moved = io_all(fd, PTR(buf), size, offset, is_write);
++#if RT_TRACE
++    if (file && file->name && strstr(file->name, ".pak")) {
++        static int pak_reads_logged;
++        if (__sync_fetch_and_add(&pak_reads_logged, 1) < 40)
++            rt_log("[files] %s %s off=%lld size=%u moved=%lld head=%02x%02x%02x%02x\n", is_write ? "WriteFile" : "ReadFile",
++                   base_name(file->name), (long long)offset, size, (long long)moved, moved > 0 ? rd8(buf) : 0,
++                   moved > 1 ? rd8(buf + 1) : 0, moved > 2 ? rd8(buf + 2) : 0, moved > 3 ? rd8(buf + 3) : 0);
++    }
++    if (!is_write && size >= (8u << 20))
++        rt_log("[files] ReadFile large %s off=%lld size=%u moved=%lld\n", base_name(file->name), (long long)offset,
++               size, (long long)moved);
++#endif
+     if (moved < 0) {
+         uint32_t error = errno_err(errno, NULL);
++        rt_log("[files] ReadFile/WriteFile failed fd=%d size=%u errno=%d\n", fd, size, errno);
+         if (ovl)
+             ovl_done(file, ovl, STATUS_UNSUCCESSFUL, 0);
+         set_last_error(error);
+@@ -659,13 +683,22 @@ static int whence_of(uint32_t method) {
+ }
+ // SetFilePointer(h, lo, *hi, method) -> new low dword
+ void I_kernel32_dll_SetFilePointer(CPU *c) {
+-    int fd = fd_of(A0, NULL);
++    HObj *file = NULL;
++    int fd = fd_of(A0, &file);
+     if (fd < 0) {
+         RET(INVALID_FILE_SIZE);
+         return;
+     }
+     int64_t dist = A2 ? (int64_t)((uint64_t)rd32(A2) << 32 | (uint32_t)A1) : (int64_t)(int32_t)A1;
+     off_t position = lseek(fd, dist, whence_of((uint32_t)A3));
++#if RT_TRACE
++    if (file && file->name && strstr(file->name, ".pak")) {
++        static int seeks_logged;
++        if (__sync_fetch_and_add(&seeks_logged, 1) < 40)
++            rt_log("[files] SetFilePointer %s dist=%lld method=%u -> %lld\n", base_name(file->name), (long long)dist,
++                   (uint32_t)A3, (long long)position);
++    }
++#endif
+     if (position < 0) {
+         set_last_error(ERR_NEGATIVE_SEEK);
+         RET(INVALID_FILE_SIZE);
+@@ -1093,6 +1126,7 @@ void I_kernel32_dll_CopyFileW(CPU *c) {
+ typedef struct {
+     DIR *dir;
+     int wide;
++    int count;
+     char pattern[1024];
+ } Find;
+ static int wild_match(const char *pattern, const char *name) {
+@@ -1257,6 +1291,12 @@ static void find_next_shim(CPU *c, int wide) {
+     Find *search = object->data;
+     search->wide = wide;
+     if (find_next(search, A1)) {
++#if RT_TRACE
++        if (search->pattern[0] && (strstr(search->pattern, "pak") || strstr(search->pattern, "Pak")) &&
++            __sync_fetch_and_add(&search->count, 1) < 40)
++            rt_log("[files] FindNext %s -> %s\n", search->pattern,
++                   wide ? "(wide)" : (const char *)PTR(A1 + FIND_DATA_NAME));
++#endif
+         RET(1);
+         return;
+     }
+diff --git a/win64/runtime/game.h b/win64/runtime/game.h
+index e6b5789..bd71bfa 100644
+--- a/win64/runtime/game.h
++++ b/win64/runtime/game.h
+@@ -72,6 +72,9 @@ typedef struct {
+     // through the API (not files Auto-Cloud syncs) shares them with its Windows release. 0: every method answers 0
+     // (cloud off, no files)
+     int steam_remote_storage;
++    // its interface layout: 0 or 12: STEAMREMOTESTORAGE_INTERFACE_VERSION012..015; 8: version008 (the legacy
++    // SteamRemoteStorage() accessor of Steamworks SDK 1.20 and earlier)
++    int steam_remote_storage_version;
+     // WinHttpCheckPlatform reports WinHTTP unavailable, so the game makes no web requests (telemetry, online config).
+     // Needs the check to come after SteamAPI_Init, unless offline is forced by <PREFIX>_STEAM_OFFLINE.
+     int offline_no_http;
+diff --git a/win64/runtime/handles.c b/win64/runtime/handles.c
+index 91d7434..146dbdf 100644
+--- a/win64/runtime/handles.c
++++ b/win64/runtime/handles.c
+@@ -5,6 +5,7 @@
+ // constant semaphore releases wake all ~20 workers each time, piling them up on handles_mutex.
+ #include "rt.h"
+ #include "handles.h"
++#include <stdatomic.h>
+ #include <stdlib.h>
+ #include <sys/sysctl.h>
+ #include <pthread/qos.h>
+@@ -27,21 +28,53 @@
+ 
+ static pthread_mutex_t handles_mutex = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t handles_cond = PTHREAD_COND_INITIALIZER;
+-#define HANDLE_SLOTS 65536   // handles are multiples of 4 below HANDLE_SLOTS * 4
++#define HANDLE_SLOTS (1u << 20)   // handles are multiples of 4 below HANDLE_SLOTS * 4
+ static HObj *handle_table[HANDLE_SLOTS];
++static uint32_t handle_cursor = 1;
++static uint32_t live_by_type[16];
++static uint32_t live_total;
+ 
+-uint64_t h_new(HObj *object) {
+-    pthread_mutex_lock(&handles_mutex);
+-    object->refs = 1;
+-    for (int i = 1; i < HANDLE_SLOTS; i++)
++static uint64_t h_alloc_slot_locked(HObj *object) {
++    if (object->handle && object->handle / 4 < HANDLE_SLOTS && handle_table[object->handle / 4] == NULL) {
++        uint32_t i = (uint32_t)(object->handle / 4);
++        handle_table[i] = object;
++        live_total++;
++        live_by_type[object->type & 15]++;
++        return object->handle;
++    }
++    for (uint32_t scanned = 0; scanned < HANDLE_SLOTS - 1; scanned++) {
++        uint32_t i = handle_cursor;
++        handle_cursor++;
++        if (handle_cursor >= HANDLE_SLOTS)
++            handle_cursor = 1;
+         if (!handle_table[i]) {
+             handle_table[i] = object;
+             object->handle = (uint64_t)i * 4;
+-            pthread_mutex_unlock(&handles_mutex);
+-            return (uint64_t)i * 4;
++            live_total++;
++            live_by_type[object->type & 15]++;
++            return object->handle;
+         }
++    }
++    return 0;
++}
++uint64_t h_new(HObj *object) {
++    pthread_mutex_lock(&handles_mutex);
++    object->refs = 1;
++    uint64_t handle = h_alloc_slot_locked(object);
+     pthread_mutex_unlock(&handles_mutex);
+-    rt_log("[win32] handle table full\n");
++    if (handle)
++        return handle;
++    CPU *cur = rt_cur();
++    rt_log("[win32] handle table full (total %u, types", live_total);
++    for (int t = 0; t < 16; t++)
++        if (live_by_type[t])
++            rt_log(" %d:%u", t, live_by_type[t]);
++    rt_log(", thread %u", rt_thread_id());
++    if (cur)
++        rt_log(", fn=0x%llx ret=0x%llx", (unsigned long long)cur->fn, (unsigned long long)rd64(cur->rsp));
++    rt_log(")\n");
++    if (cur)
++        rt_backtrace(cur);
+     abort();
+ }
+ HObj *h_get(uint64_t handle) {
+@@ -55,11 +88,18 @@ HObj *h_alloc(int type) {
+     object->type = type;
+     return object;
+ }
++static void named_mutex_remove_locked(HObj *object);
+ static void h_release(uint64_t handle) {
+     pthread_mutex_lock(&handles_mutex);
+     HObj *object = h_get(handle);
+     if (object && --object->refs == 0) {
+         handle_table[handle / 4] = NULL;
++        if (object->type == HT_MUTEX && object->name)
++            named_mutex_remove_locked(object);
++        if (live_total)
++            live_total--;
++        if (live_by_type[object->type & 15])
++            live_by_type[object->type & 15]--;
+         pthread_mutex_unlock(&handles_mutex);
+         if (object->close)
+             object->close(object);
+@@ -292,6 +332,12 @@ uint32_t h_wait(int count, const uint64_t *handles, int all, uint32_t ms) {
+     if (count > MAXIMUM_WAIT_OBJECTS)
+         count = MAXIMUM_WAIT_OBJECTS;
+     note_wait(tid, count, handles, all, ms);
++    static int main_wait_logs;
++    if (pthread_main_np() && ms == INFINITE && main_wait_logs++ < 20) {
++        HObj *waiting_object = h_get(handles[0]);
++        rt_log("[wait] main handle=0x%llx type=%d\n", (unsigned long long)handles[0],
++               waiting_object ? waiting_object->type : -1);
++    }
+     struct timespec until;
+     deadline(&until, ms);
+     int on_main = pthread_main_np();
+@@ -479,16 +525,93 @@ void I_kernel32_dll_ResetEvent(CPU *c) {
+ void I_kernel32_dll_PulseEvent(CPU *c) {
+     I_kernel32_dll_SetEvent(c);
+ }
+-void I_kernel32_dll_CreateMutexW(CPU *c) {
+-    HObj *object = h_alloc(HT_MUTEX);
+-    if (A1) {
++typedef struct NamedMutex {
++    char *name;
++    HObj *object;
++    struct NamedMutex *next;
++} NamedMutex;
++static NamedMutex *named_mutexes;
++static HObj *named_mutex_find(const char *name) {
++    for (NamedMutex *entry = named_mutexes; entry; entry = entry->next)
++        if (!strcmp(entry->name, name))
++            return entry->object;
++    return NULL;
++}
++static void named_mutex_remove_locked(HObj *object) {
++    for (NamedMutex **link = &named_mutexes; *link; link = &(*link)->next) {
++        if ((*link)->object == object) {
++            NamedMutex *entry = *link;
++            *link = entry->next;
++            free(entry->name);
++            free(entry);
++            return;
++        }
++    }
++}
++static uint64_t create_mutex(const char *name, int initial_owner) {
++    pthread_mutex_lock(&handles_mutex);
++    HObj *object = name ? named_mutex_find(name) : NULL;
++    if (object) {
++        object->refs++;
++        uint64_t handle = h_alloc_slot_locked(object);
++        pthread_mutex_unlock(&handles_mutex);
++        set_last_error(183);   // ERROR_ALREADY_EXISTS
++        return handle;
++    }
++    object = h_alloc(HT_MUTEX);
++    if (initial_owner) {
+         object->owner = rt_thread_id();
+         object->recursion = 1;
+     }
+-    RET(h_new(object));
++    if (name) {
++        object->name = strdup(name);
++        NamedMutex *entry = calloc(1, sizeof *entry);
++        entry->name = strdup(name);
++        entry->object = object;
++        entry->next = named_mutexes;
++        named_mutexes = entry;
++    }
++    object->refs = 1;
++    uint64_t handle = h_alloc_slot_locked(object);
++    pthread_mutex_unlock(&handles_mutex);
++    set_last_error(0);
++    return handle;
++}
++void I_kernel32_dll_CreateMutexW(CPU *c) {
++    char *name = A2 ? w16_to_utf8(PTR(A2)) : NULL;
++    uint64_t handle = create_mutex(name, (int)A1);
++    free(name);
++    RET(handle);
+ }
+ void I_kernel32_dll_CreateMutexA(CPU *c) {
+-    I_kernel32_dll_CreateMutexW(c);
++    char *name = A2 ? strdup(PTR(A2)) : NULL;
++    uint64_t handle = create_mutex(name, (int)A1);
++    free(name);
++    RET(handle);
++}
++void I_kernel32_dll_SignalObjectAndWait(CPU *c) {
++    uint64_t signal_handle = A0;
++    uint64_t wait_handle = A1;
++    uint32_t timeout = (uint32_t)A2;
++    uint32_t tid = rt_thread_id();
++    pthread_mutex_lock(&handles_mutex);
++    HObj *object = h_get(signal_handle);
++    if (object) {
++        if (object->type == HT_EVENT)
++            object->state = 1;
++        else if (object->type == HT_SEMAPHORE) {
++            if (object->count < object->max)
++                object->count++;
++        } else if (object->type == HT_MUTEX) {
++            if (object->owner == tid && --object->recursion == 0)
++                object->owner = 0;
++        } else if (object->type == HT_TIMER)
++            object->state = 1;
++        h_wake(object);
++    }
++    pthread_mutex_unlock(&handles_mutex);
++    h_signal_all();
++    RET(h_wait(1, &wait_handle, 0, timeout));
+ }
+ void I_kernel32_dll_ReleaseMutex(CPU *c) {
+     pthread_mutex_lock(&handles_mutex);
+@@ -802,7 +925,9 @@ static void *thread_main(void *arg) {
+         pthread_cond_wait(&handles_cond, &handles_mutex);
+     h_unlock();
+     uint64_t args[1] = { start_info->param };
++    rt_log("[win32] thread %u start 0x%llx\n", rt_thread_id(), (unsigned long long)start_info->start);
+     uint64_t exit_code = guest_call(start_info->cpu, start_info->start, 1, args);
++    rt_log("[win32] thread %u returned %llu\n", rt_thread_id(), (unsigned long long)exit_code);
+     finish_thread_object(start_info->obj, exit_code);
+     return NULL;
+ }
+@@ -843,6 +968,8 @@ uint64_t rt_create_thread(uint64_t stack, uint64_t start, uint64_t param, uint32
+     if (pthread_create(&thread, &attr, thread_main, start_info))
+         return 0;
+     start_info->obj->pt = thread;
++    rt_log("[win32] CreateThread start=0x%llx tid=%u handle=0x%llx\n", (unsigned long long)start, start_info->obj->tid,
++           (unsigned long long)handle);
+     return handle;
+ }
+ // CreateThread(sec, stack, start, param, flags, *tid)
+@@ -936,7 +1063,8 @@ void I_kernel32_dll_GetProcessAffinityMask(CPU *c) {
+     RET(1);
+ }
+ void I_kernel32_dll_ExitThread(CPU *c) {
+-    rt_log("[win32] ExitThread(%u)\n", (unsigned)A0);
++    rt_log("[win32] ExitThread(%u) thread %u ret=0x%llx%s\n", (unsigned)A0, rt_thread_id(),
++           (unsigned long long)rd64(c->rsp), current_thread_object ? "" : " (non-guest/main thread)");
+     if (rt_game.exit_thread_signals_handle && current_thread_object)
+         finish_thread_object(current_thread_object, A0);
+     pthread_exit(NULL);
+diff --git a/win64/runtime/input.c b/win64/runtime/input.c
+index 6c022ca..f20c41e 100644
+--- a/win64/runtime/input.c
++++ b/win64/runtime/input.c
+@@ -267,11 +267,17 @@ void I_ole32_dll_CoCreateInstance(CPU *c) {
+     RET(REGDB_E_CLASSNOTREG);
+ }
+ void I_ole32_dll_CoTaskMemAlloc(CPU *c) {
++#if RT_TRACE
++    rt_mem_alloc_note("CoTaskMemAlloc", A0, rd64(c->rsp));
++#endif
+     RET(G(malloc(A0 ? A0 : 1)));
+ }
+ void I_ole32_dll_CoTaskMemFree(CPU *c) {
+     free(PTR(A0));
+ }
+ void I_ole32_dll_CoTaskMemRealloc(CPU *c) {
++#if RT_TRACE
++    rt_mem_alloc_note("CoTaskMemRealloc", A1, rd64(c->rsp));
++#endif
+     RET(G(realloc(PTR(A0), A1 ? A1 : 1)));
+ }
+diff --git a/win64/runtime/kernel32.c b/win64/runtime/kernel32.c
+index 4b34aba..a834073 100644
+--- a/win64/runtime/kernel32.c
++++ b/win64/runtime/kernel32.c
+@@ -109,6 +109,7 @@ void win32_init(int argc, char **argv) {
+     }
+     g_cmdline_a = strdup(buf);
+     g_cmdline_w = utf8_to_w16(buf);
++    rt_msvcr_set_cmdline(G(g_cmdline_a), G(g_cmdline_w));
+     g_process_heap = 0x4845415000000001ull;   // pseudo handle; HeapAlloc ignores it
+ }
+ void I_kernel32_dll_GetCommandLineA(CPU *c) {
+@@ -289,7 +290,13 @@ static uint64_t *heap_block_header(void *block) {
+ }
+ void *rt_heap_alloc(size_t size, int zero) {
+     void *raw = zero ? calloc(1, size + HEAP_HEADER_SIZE) : malloc(size + HEAP_HEADER_SIZE);
+-    return raw ? heap_block_init(raw, size) : NULL;
++    if (!raw) {
++        static _Atomic int failures;
++        if (atomic_fetch_add(&failures, 1) < 8)
++            rt_log("[win32] HeapAlloc(%zu) failed (out of memory or address space)\n", size);
++        return NULL;
++    }
++    return heap_block_init(raw, size);
+ }
+ void rt_heap_free(void *block) {
+     if (!block)
+@@ -341,11 +348,23 @@ void I_kernel32_dll_HeapDestroy(CPU *c) {
+     RET(1);
+ }
+ void I_kernel32_dll_HeapAlloc(CPU *c) {
++#if RT_TRACE
++    if (A2 >= (64ull << 20))
++        rt_log("[mem] HeapAlloc(%llu) from guest 0x%llx\n", (unsigned long long)A2,
++               (unsigned long long)rd64(c->rsp));
++    rt_mem_alloc_note("HeapAlloc", A2, rd64(c->rsp));
++#endif
+     RET(G(rt_heap_alloc(A2, (A1 & HEAP_ZERO_MEMORY) != 0)));
+ }
+ void I_kernel32_dll_HeapReAlloc(CPU *c) {
+     void *old = PTR(A2);
+     size_t size = A3;
++#if RT_TRACE
++    if (size >= (64ull << 20))
++        rt_log("[mem] HeapReAlloc(%llu) from guest 0x%llx\n", (unsigned long long)size,
++               (unsigned long long)rd64(c->rsp));
++    rt_mem_alloc_note("HeapReAlloc", size, rd64(c->rsp));
++#endif
+     uint32_t flags = (uint32_t)A1;
+     if (!old) {
+         RET(G(rt_heap_alloc(size, (flags & HEAP_ZERO_MEMORY) != 0)));
+@@ -407,9 +426,15 @@ void I_kernel32_dll_GlobalFree(CPU *c) {
+ }
+ #define LMEM_ZEROINIT 0x40   // and GMEM_ZEROINIT
+ void I_kernel32_dll_LocalAlloc(CPU *c) {
++#if RT_TRACE
++    rt_mem_alloc_note("LocalAlloc", A1, rd64(c->rsp));
++#endif
+     RET(G(rt_heap_alloc(A1, (A0 & LMEM_ZEROINIT) != 0)));
+ }
+ void I_kernel32_dll_GlobalAlloc(CPU *c) {
++#if RT_TRACE
++    rt_mem_alloc_note("GlobalAlloc", A1, rd64(c->rsp));
++#endif
+     RET(G(rt_heap_alloc(A1, (A0 & LMEM_ZEROINIT) != 0)));
+ }
+ 
+@@ -427,10 +452,62 @@ void I_kernel32_dll_GlobalAlloc(CPU *c) {
+ typedef struct {
+     uint64_t base;
+     uint64_t size;
++    uint64_t caller;
++    uint32_t type;
+ } Region;
+ static Region regions[65536];
+ static int region_count;
+ static pthread_mutex_t regions_mutex = PTHREAD_MUTEX_INITIALIZER;
++#if RT_TRACE
++// RT_VMREPORT: where the guest's VirtualAlloc regions are and how much of each is resident (mincore).
++void rt_vm_report(const char *reason) {
++    enum { TOP = 8 };
++    struct { uint64_t base, size, resident, caller; } top[TOP] = {{ 0 }};
++    size_t page = (size_t)getpagesize();
++    unsigned long long total_size = 0, total_resident = 0;
++    int scanned = 0, count = 0;
++    pthread_mutex_lock(&regions_mutex);
++    for (int i = 0; i < region_count; i++) {
++        Region *r = &regions[i];
++        count++;
++        total_size += r->size;
++        uint64_t resident_pages = 0;
++        size_t pages = (r->size + page - 1) / page;
++        for (size_t first = 0; first < pages; first += 4096) {
++            size_t chunk = pages - first;
++            if (chunk > 4096)
++                chunk = 4096;
++            unsigned char vec[4096];
++            if (mincore((void *)(uintptr_t)(r->base + first * page), chunk * page, (char *)vec) == 0)
++                for (size_t k = 0; k < chunk; k++)
++                    resident_pages += vec[k] & 1;
++            if (++scanned > 4096)
++                break;
++        }
++        uint64_t resident = resident_pages * page;
++        total_resident += resident;
++        if (resident < (4ull << 20))
++            continue;
++        int slot = TOP - 1;
++        if (resident <= top[slot].resident)
++            continue;
++        while (slot > 0 && resident > top[slot - 1].resident) {
++            top[slot] = top[slot - 1];
++            slot--;
++        }
++        top[slot] = (typeof(top[0])){ r->base, r->size, resident, r->caller };
++        if (scanned > 4096)
++            break;
++    }
++    pthread_mutex_unlock(&regions_mutex);
++    rt_log("[mem] %s: guest VirtualAlloc %d regions, %llu MB virtual, %llu MB resident\n", reason, count,
++           total_size >> 20, total_resident >> 20);
++    for (int i = 0; i < TOP && top[i].resident; i++)
++        rt_log("[mem]   region 0x%llx size %llu MB resident %llu MB from guest 0x%llx\n",
++               (unsigned long long)top[i].base, top[i].size >> 20, top[i].resident >> 20,
++               (unsigned long long)top[i].caller);
++}
++#endif
+ static Region *region_of(uint64_t address) {
+     for (int i = 0; i < region_count; i++)
+         if (address >= regions[i].base && address < regions[i].base + regions[i].size)
+@@ -441,6 +518,13 @@ void I_kernel32_dll_VirtualAlloc(CPU *c) {
+     uint64_t addr = A0;
+     uint64_t size = (A1 + 0xFFF) & ~0xFFFull;
+     uint32_t type = (uint32_t)A2;
++    uint64_t alloc_caller = rd64(c->rsp);
++#if RT_TRACE
++    if (A1 >= (64ull << 20))
++        rt_log("[mem] VirtualAlloc(%llu, type=0x%x, addr=0x%llx) from guest 0x%llx\n",
++               (unsigned long long)A1, type, (unsigned long long)addr, (unsigned long long)rd64(c->rsp));
++    rt_mem_alloc_note("VirtualAlloc", A1, rd64(c->rsp));
++#endif
+     if (addr && !(type & MEM_RESERVE)) {   // commit inside an earlier reservation: already readable/writable
+         RET(addr & ~0xFFFull);
+         return;
+@@ -473,13 +557,17 @@ void I_kernel32_dll_VirtualAlloc(CPU *c) {
+         (addr && G(mapping) != addr)) {   // a fixed address that is not free fails, as on Windows
+         if (mapping != MAP_FAILED)
+             munmap(mapping, size);
++        static _Atomic int failures;
++        if (atomic_fetch_add(&failures, 1) < 8)
++            rt_log("[win32] VirtualAlloc(0x%llx, %llu, 0x%x) failed: %s\n", (unsigned long long)addr,
++                   (unsigned long long)size, type, mapping == MAP_FAILED ? strerror(errno) : "address in use");
+         set_last_error(ERROR_INVALID_ADDRESS);
+         RET(0);
+         return;
+     }
+     pthread_mutex_lock(&regions_mutex);
+     if (region_count < 65536)
+-        regions[region_count++] = (Region){ G(mapping), size };
++        regions[region_count++] = (Region){ G(mapping), size, alloc_caller, type };
+     pthread_mutex_unlock(&regions_mutex);
+     RET(G(mapping));
+ }
+@@ -1463,7 +1551,7 @@ static const char *known_dlls[] = { "kernel32",  "kernelbase", "ntdll",     "use
+                                     "ws2_32",    "wsock32",    "winhttp",   "iphlpapi",    "steam_api64",
+                                     "bink2w64",  "version",    "powrprof",  "combase",     "cchromaeditorlibrary",
+                                     "pdh",       "security",   "secur32",   "sspicli",     "mmdevapi",
+-                                    NULL };
++                                    "dxgi",      "d3d11",      NULL };
+ static void dll_base(const char *name, char *out, size_t size) {
+     // "C:\x\KERNEL32.DLL" -> "kernel32"; api-ms-win-core-* -> kernel32
+     const char *file_name = name;
+@@ -2051,6 +2139,10 @@ void I_kernel32_dll_CreateFileMappingA(CPU *c) {
+         }
+         if (!size)
+             size = (uint64_t)info.st_size;
++#if RT_TRACE
++        rt_log("[files] CreateFileMapping handle=0x%llx path=%s size=%llu\n", (unsigned long long)file,
++               file_object->name ? file_object->name : "?", (unsigned long long)size);
++#endif
+         if (size && size <= (uint64_t)info.st_size) {
+             mapping->mem = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, file_object->fd, 0);
+             if (mapping->mem == MAP_FAILED)
+@@ -2115,6 +2207,10 @@ void I_kernel32_dll_MapViewOfFile(CPU *c) {
+     }
+     Mapping *mapping = object->data;
+     uint64_t offset = ((uint64_t)(uint32_t)A2 << 32) | (uint32_t)A3;
++#if RT_TRACE
++    rt_log("[files] MapViewOfFile handle=0x%llx offset=%llu size=%llu mem=%p\n", (unsigned long long)A0,
++           (unsigned long long)offset, (unsigned long long)mapping->size, mapping->mem);
++#endif
+     if (offset > mapping->size) {
+         set_last_error(ERROR_INVALID_PARAMETER);
+         RET(0);
+@@ -2278,3 +2374,11 @@ void I_kernel32_dll_AddVectoredExceptionHandler(CPU *c) {
+ void I_kernel32_dll_RemoveVectoredExceptionHandler(CPU *c) {
+     RET(1);
+ }
++
++
++// QueryDepthSList: depth word of our simplified SLIST_HEADER.
++void I_kernel32_dll_QueryDepthSList(CPU *c) {
++    uint64_t header = A0;
++    if (!header) { RET(0); return; }
++    RET(rd16(header + SLIST_HEAD_DEPTH));
++}
 diff --git a/win64/runtime/msvcp.c b/win64/runtime/msvcp.c
-index 31f21e7..8a22cdc 100644
+index 31f21e7..9266e3f 100644
 --- a/win64/runtime/msvcp.c
 +++ b/win64/runtime/msvcp.c
-@@ -1742,6 +1742,9 @@ CP(_precision_ios_base_std__QEAA_J_J_Z) {
+@@ -9,6 +9,7 @@
+ //   basic_ostream<char>: a vbptr, with basic_ios as its virtual base (found through vbtable[1]).
+ // Locales are the "C" locale; a locale object is an opaque block the game only passes around.
+ #include <errno.h>
++#include <float.h>
+ #include <math.h>
+ #include <pthread.h>
+ #include <stdlib.h>
+@@ -1278,6 +1279,57 @@ CP(__Syserror_map_std__YAPEBDH_Z) {
+     RET(G(message));
+ }
+ 
++// MSVCP100 (VS2010) container-proxy and numeric_limits helpers.
++#define M100(name) void I_msvcp100_dll_##name(CPU *c)
++M100(__0_Container_base12_std__QEAA_XZ) {
++    wr64(A0, 0);
++}
++M100(__1_Container_base12_std__QEAA_XZ) {
++    wr64(A0, 0);
++}
++M100(__Orphan_all__Container_base0_std__QEAAXXZ) {
++    (void)c;
++}
++M100(__Orphan_all__Container_base12_std__QEAAXXZ) {
++    uint64_t proxy = rd64(A0);
++    if (!proxy)
++        return;
++    uint64_t it = rd64(proxy + 8);
++    unsigned guard = 0;
++    while (it && guard++ < 4096) {
++        wr64(it, 0);
++        it = rd64(it + 8);
++    }
++    wr64(proxy + 8, 0);
++}
++M100(__Swap_all__Container_base0_std__QEAAXAEAU12__Z) {
++    (void)c;
++}
++M100(__Swap_all__Container_base12_std__QEAAXAEAU12__Z) {
++    uint64_t a = rd64(A0), b = rd64(A1);
++    wr64(A0, b);
++    wr64(A1, a);
++    if (b)
++        wr64(b, A0);
++    if (a)
++        wr64(a, A1);
++}
++M100(__Xfunc_tr1_std__YAXXZ) {
++    cxx_error(c, "tr1 function call", 0);
++}
++M100(__Xlength_error_std__YAXPEBD_Z) {
++    cxx_error(c, "length_error", A0);
++}
++M100(__Xout_of_range_std__YAXPEBD_Z) {
++    cxx_error(c, "out_of_range", A0);
++}
++M100(_max___numeric_limits_F_std__SAFXZ) {
++    RET(0x7fff);
++}
++M100(_max___numeric_limits_M_std__SAMXZ) {
++    RETF(FLT_MAX);
++}
++
+ // ---------------- locale, facets, time_get ----------------
+ // Enough of Microsoft's locale machinery for inline use_facet<time_get> and std::get_time. A locale is { pad,
+ // _Locimp * } (16 bytes); the _Locimp is itself a facet: vftable { dtor, _Incref, _Decref }, _Myrefs +8, _Facetvec
+@@ -1742,6 +1794,9 @@ CP(_precision_ios_base_std__QEAA_J_J_Z) {
  // here before it binds a slot). std::cout and std::cerr are streams over the base stream buffer, which takes nothing:
  // what the game prints there is dropped. locale::id objects and std::_Raise_handler are words the game reads.
  uint64_t rt_data_import(const char *name) {
@@ -232,10 +1262,10 @@ index 31f21e7..8a22cdc 100644
          uint8_t ostream[0x68];
 diff --git a/win64/runtime/msvcr.c b/win64/runtime/msvcr.c
 new file mode 100644
-index 0000000..055e1fc
+index 0000000..864a90a
 --- /dev/null
 +++ b/win64/runtime/msvcr.c
-@@ -0,0 +1,573 @@
+@@ -0,0 +1,741 @@
 +// MSVCR100.dll compatibility for games linked against the pre-UCRT MSVC runtime.
 +// Each handler forwards to the equivalent UCRT/vcruntime implementation.
 +#include "rt.h"
@@ -577,6 +1607,8 @@ index 0000000..055e1fc
 +#include <string.h>
 +#include <math.h>
 +#include <wchar.h>
++#include <time.h>
++#include <unistd.h>
 +#include "ucrt.h"
 +
 +static int msvcr_fmode = 0x4000;
@@ -584,6 +1616,11 @@ index 0000000..055e1fc
 +static uint64_t msvcr_acmdln;
 +static uint64_t msvcr_wcmdln;
 +static double msvcr_huge = 0.0;
++
++void rt_msvcr_set_cmdline(uint64_t acmdln, uint64_t wcmdln) {
++    msvcr_acmdln = acmdln;
++    msvcr_wcmdln = wcmdln;
++}
 +
 +uint64_t rt_msvcr_data_import(const char *name) {
 +    if (strncmp(name, "msvcr100.dll!", 13))
@@ -593,20 +1630,10 @@ index 0000000..055e1fc
 +        return G(&msvcr_fmode);
 +    if (!strcmp(symbol, "_commode"))
 +        return G(&msvcr_commode);
-+    if (!strcmp(symbol, "_acmdln")) {
-+        if (!msvcr_acmdln) {
-+            CPU cpu;
-+            memset(&cpu, 0, sizeof cpu);
-+            I_kernel32_dll_GetCommandLineA(&cpu);
-+            msvcr_acmdln = cpu.rax;
-+        }
++    if (!strcmp(symbol, "_acmdln"))
 +        return G(&msvcr_acmdln);
-+    }
-+    if (!strcmp(symbol, "_wcmdln")) {
-+        if (!msvcr_wcmdln)
-+            msvcr_wcmdln = 0;
++    if (!strcmp(symbol, "_wcmdln"))
 +        return G(&msvcr_wcmdln);
-+    }
 +    if (!strcmp(symbol, "_HUGE"))
 +        return G(&msvcr_huge);
 +    return 0;
@@ -718,53 +1745,74 @@ index 0000000..055e1fc
 +void I_msvcr100_dll__memicmp(CPU *c) {
 +    RET((uint32_t)msvcr_memicmp(PTR(A0), PTR(A1), A2, 1));
 +}
-+static char *msvcr_itoa_impl(char *out, char *end, long long value, unsigned radix) {
++static char *msvcr_format_unsigned(char *out, unsigned long long n, unsigned radix) {
 +    char tmp[70];
-+    int negative = value < 0 && radix == 10;
-+    unsigned long long n = negative ? (unsigned long long)(-(value + 1)) + 1 : (unsigned long long)value;
 +    int i = 0;
 +    do {
 +        int d = (int)(n % radix);
 +        tmp[i++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
 +        n /= radix;
 +    } while (n);
-+    if (negative) out[end ? 0 : 0] = '\0';
++    while (i) *out++ = tmp[--i];
++    *out = '\0';
++    return out;
++}
++static char *msvcr_format_signed32(char *out, int32_t value, unsigned radix) {
++    if (radix == 10 && value < 0) {
++        *out++ = '-';
++        return msvcr_format_unsigned(out, (unsigned long long)(-(int64_t)value), 10);
++    }
++    return msvcr_format_unsigned(out, radix == 10 ? (unsigned long long)value : (unsigned long long)(uint32_t)value, radix);
++}
++void I_msvcr100_dll__itoa(CPU *c) {
++    int32_t value = (int32_t)A0;
++    char *out = PTR(A1);
++    unsigned radix = (unsigned)A2;
++    if (out && radix >= 2 && radix <= 36) msvcr_format_signed32(out, value, radix);
++    RET(G(out));
++}
++void I_msvcr100_dll__itoa_s(CPU *c) {
++    int32_t value = (int32_t)A0;
++    char *out = PTR(A1);
++    size_t size = (size_t)A2;
++    unsigned radix = (unsigned)A3;
++    if (!out || size == 0 || radix < 2 || radix > 36) { RET(22); return; }
++    char tmp[70];
++    int i = 0;
++    unsigned long long n = value < 0 && radix == 10 ? (unsigned long long)(-(int64_t)value) : (unsigned long long)(uint32_t)value;
++    do {
++        int d = (int)(n % radix);
++        tmp[i++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
++        n /= radix;
++    } while (n);
++    int negative = value < 0 && radix == 10;
++    if ((size_t)i + (size_t)negative + 1 > size) { out[0] = '\0'; RET(34); return; }
 +    char *p = out;
 +    if (negative) *p++ = '-';
 +    while (i) *p++ = tmp[--i];
 +    *p = '\0';
-+    return out;
-+}
-+void I_msvcr100_dll__itoa(CPU *c) {
-+    char *out = PTR(A0);
-+    msvcr_itoa_impl(out, NULL, (int32_t)A1, A2);
-+    RET(G(out));
-+}
-+void I_msvcr100_dll__itoa_s(CPU *c) {
-+    char *out = PTR(A0);
-+    if (!out || A1 == 0) { RET(22); return; }
-+    msvcr_itoa_impl(out, NULL, (int32_t)A2, A3);
 +    RET(0);
 +}
 +void I_msvcr100_dll__ltoa(CPU *c) {
-+    char *out = PTR(A0);
-+    msvcr_itoa_impl(out, NULL, (int32_t)A1, A2);
++    int32_t value = (int32_t)A0;
++    char *out = PTR(A1);
++    unsigned radix = (unsigned)A2;
++    if (out && radix >= 2 && radix <= 36) msvcr_format_signed32(out, value, radix);
 +    RET(G(out));
 +}
 +void I_msvcr100_dll__ultoa(CPU *c) {
-+    char *out = PTR(A0);
-+    msvcr_itoa_impl(out, NULL, (uint32_t)A1, (unsigned)A2);
++    uint32_t value = (uint32_t)A0;
++    char *out = PTR(A1);
++    unsigned radix = (unsigned)A2;
++    if (out && radix >= 2 && radix <= 36) msvcr_format_unsigned(out, value, radix);
 +    RET(G(out));
 +}
 +void I_msvcr100_dll__ui64toa(CPU *c) {
-+    char *out = PTR(A0);
-+    msvcr_itoa_impl(out, NULL, 0, 10);
-+    // full 64-bit unsigned conversion
-+    char tmp[70]; int i = 0; unsigned long long n = A1; unsigned radix = (unsigned)A2 ? (unsigned)A2 : 10;
-+    do { int d = (int)(n % radix); tmp[i++] = (char)(d < 10 ? '0' + d : 'a' + d - 10); n /= radix; } while (n);
-+    while (i) *out++ = tmp[--i];
-+    *out = '\0';
-+    RET(A0);
++    uint64_t value = A0;
++    char *out = PTR(A1);
++    unsigned radix = (unsigned)A2;
++    if (out && radix >= 2 && radix <= 36) msvcr_format_unsigned(out, value, radix);
++    RET(G(out));
 +}
 +void I_msvcr100_dll_ldiv(CPU *c) {
 +    int32_t numer = (int32_t)A0, denom = (int32_t)A1;
@@ -809,11 +1857,474 @@ index 0000000..055e1fc
 +    }
 +    RET(function);
 +}
++
++void I_msvcr100_dll__ismbblead(CPU *c) {
++    (void)c;
++    RET(0);
++}
++void I_msvcr100_dll_putc(CPU *c) {
++    I_msvcr100_dll_fputc(c);
++}
++void I_msvcr100_dll__strlwr_s(CPU *c) {
++    char *text = PTR(A0);
++    size_t size = A1;
++    if (!text || !size) { RET(22); return; }
++    if (strlen(text) + 1 > size) { RET(34); return; }
++    for (char *p = text; *p; p++)
++        if (*p >= 'A' && *p <= 'Z')
++            *p = (char)(*p + ('a' - 'A'));
++    RET(0);
++}
++void I_msvcr100_dll__strtime(CPU *c) {
++    char *out = PTR(A0);
++    time_t now = time(NULL);
++    struct tm tm;
++    localtime_r(&now, &tm);
++    snprintf(out, 16, "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
++    RET(A0);
++}
++void I_msvcr100_dll__strdate(CPU *c) {
++    char *out = PTR(A0);
++    time_t now = time(NULL);
++    struct tm tm;
++    localtime_r(&now, &tm);
++    snprintf(out, 16, "%02d/%02d/%02d", tm.tm_mon + 1, tm.tm_mday, (tm.tm_year + 1900) % 100);
++    RET(A0);
++}
++void I_msvcr100_dll__makepath(CPU *c) {
++    char *out = PTR(A0);
++    const char *drive = A1 ? PTR(A1) : "";
++    const char *dir = A2 ? PTR(A2) : "";
++    const char *fname = A3 ? PTR(A3) : "";
++    const char *ext = AN(4) ? PTR(AN(4)) : "";
++    char *p = out;
++    if (drive && *drive && drive[1] == ':') { *p++ = drive[0]; *p++ = ':'; }
++    if (dir && *dir) { strcpy(p, dir); p += strlen(p); if (p > out && p[-1] != '\\' && p[-1] != '/') *p++ = '\\'; }
++    if (fname && *fname) { strcpy(p, fname); p += strlen(p); }
++    if (ext && *ext) { if (*ext != '.') *p++ = '.'; strcpy(p, ext); }
++    *p = 0;
++}
++void I_msvcr100_dll__wcsicoll(CPU *c) {
++    const uint16_t *a = PTR(A0), *b = PTR(A1);
++    if (!a || !b) { RET((uint32_t)(a ? 1 : b ? (uint32_t)-1 : 0)); return; }
++    while (*a && *b) {
++        uint16_t x = *a++, y = *b++;
++        if (x >= 'A' && x <= 'Z') x = (uint16_t)(x + 32);
++        if (y >= 'A' && y <= 'Z') y = (uint16_t)(y + 32);
++        if (x != y) { RET((uint32_t)((int)x - (int)y)); return; }
++    }
++    RET((uint32_t)((int)*a - (int)*b));
++}
++void I_msvcr100_dll__XcptFilter(CPU *c) {
++    (void)c;
++    RET(0);
++}
++// MSVCR100 std::exception object: vftable (unused), _m_what +8, _m_do_free +16.
++void I_msvcr100_dll___0exception_std__QEAA_AEBQEBD_Z(CPU *c) {
++    uint64_t self = A0;
++    const char *message = A1 ? (const char *)PTR(rd64(A1)) : NULL;
++    memset(PTR(self), 0, 24);
++    wr64(self + 8, G(message));
++    wr8(self + 16, 0);
++    RET(self);
++}
++void I_msvcr100_dll___0exception_std__QEAA_AEBQEBDH_Z(CPU *c) {
++    I_msvcr100_dll___0exception_std__QEAA_AEBQEBD_Z(c);
++}
++void I_msvcr100_dll___0exception_std__QEAA_AEBV01__Z(CPU *c) {
++    uint64_t self = A0;
++    const char *message = (const char *)PTR(rd64(A1 + 8));
++    memset(PTR(self), 0, 24);
++    wr64(self + 8, G(message));
++    wr8(self + 16, 0);
++    RET(self);
++}
++void I_msvcr100_dll___1exception_std__UEAA_XZ(CPU *c) {
++    (void)c;
++}
++void I_msvcr100_dll__setjmp(CPU *c) {
++    (void)c;
++    RET(0);
++}
++void I_msvcr100_dll__fcvt_s(CPU *c) {
++    char *buffer = PTR(A0);
++    size_t size = A1;
++    double value = AD(2);
++    int count = (int)A3;
++    if (!buffer || !size) { RET(22); return; }
++    if (count < 0) count = 0;
++    char temp[512];
++    int negative = value < 0;
++    if (negative) value = -value;
++    snprintf(temp, sizeof temp, "%.*f", count, value);
++    int decimal = (int)(strchr(temp, '.') - temp);
++    char digits[512];
++    size_t n = 0;
++    for (const char *p = temp; *p && n + 1 < sizeof digits; p++)
++        if (*p != '.') digits[n++] = *p;
++    digits[n] = 0;
++    if (n + 1 > size) { RET(34); return; }
++    strcpy(buffer, digits);
++    if (AN(4)) wr32(AN(4), (uint32_t)(negative ? -decimal : decimal));
++    if (AN(5)) wr32(AN(5), (uint32_t)negative);
++    RET(0);
++}
++void I_msvcr100_dll__fullpath(CPU *c) {
++    const char *path = PTR(A1);
++    char resolved[2048];
++    char cwd[1024];
++    if (!realpath(path, resolved)) {
++        if (path && (path[0] == '/' || path[0] == '\\' || (path[0] && path[1] == ':'))) {
++            strncpy(resolved, path, sizeof resolved - 1);
++            resolved[sizeof resolved - 1] = 0;
++        } else if (getcwd(cwd, sizeof cwd)) {
++            snprintf(resolved, sizeof resolved, "%s/%s", cwd, path ? path : "");
++        } else {
++            RET(0);
++            return;
++        }
++    }
++    size_t length = strlen(resolved);
++    if (A0) {
++        if (A2 && length + 1 > A2) { ucrt_set_errno(34); RET(0); return; }
++        memcpy(PTR(A0), resolved, length + 1);
++        RET(A0);
++    }
++    char *copy = strdup(resolved);
++    RET(G(copy));
++}
++void I_msvcr100_dll__what_exception_std__UEBAPEBDXZ(CPU *c) {
++    const char *message = (const char *)PTR(rd64(A0 + 8));
++    RET(G(message ? message : "Unknown exception"));
++}
++void I_msvcr100_dll___type_info_dtor_internal_method_type_info__QEAAXXZ(CPU *c) {
++    (void)c;
++}
++void I_msvcr100_dll__terminate__YAXXZ(CPU *c) {
++    (void)c;
++    rt_log("[msvcr100] std::terminate\n");
++    abort();
++}
++
++#include "msvcr100_auto.c"
 diff --git a/win64/runtime/optional/d3d11_dxmt.c b/win64/runtime/optional/d3d11_dxmt.c
-index e2f46de..d500d31 100644
+index e2f46de..09e44ec 100644
 --- a/win64/runtime/optional/d3d11_dxmt.c
 +++ b/win64/runtime/optional/d3d11_dxmt.c
-@@ -332,6 +332,17 @@ static void *open_library(const char *folder, const char *name) {
+@@ -23,8 +23,14 @@
+ #include <stdatomic.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ #include <unistd.h>
+ #include <wchar.h>
++#ifdef HOST_IOS
++#include <mach/mach.h>
++#include <malloc/malloc.h>
++#include <os/proc.h>
++#endif
+ // the Windows headers first: rt.h's short macro names (A0, G, PTR...) must not reach them
+ #define CINTERFACE
+ #define COBJMACROS
+@@ -125,6 +131,24 @@ static AdoptedTable adopted[ADOPTED_SLOTS];
+ static int adopted_count;
+ 
+ static pthread_mutex_t adopt_lock = PTHREAD_MUTEX_INITIALIZER;
++#if RT_TRACE
++#define TRACKED_SLOTS 64
++static void *tracked[TRACKED_SLOTS];
++static int tracked_count;
++static void track_object(void *object) {
++    if (!object)
++        return;
++    pthread_mutex_lock(&adopt_lock);
++    for (int i = 0; i < tracked_count; i++)
++        if (tracked[i] == object) {
++            pthread_mutex_unlock(&adopt_lock);
++            return;
++        }
++    if (tracked_count < TRACKED_SLOTS)
++        tracked[tracked_count++] = object;
++    pthread_mutex_unlock(&adopt_lock);
++}
++#endif
+ 
+ static size_t slot_of(uint64_t value, size_t slots) {
+     return (size_t)((value >> 3) * 0x9E3779B97F4A7C15ull >> 40) & (slots - 1);
+@@ -164,6 +188,148 @@ static void learn_function(uint64_t address, const BridgeMethod *method) {
+     known_count++;
+ }
+ 
++// RT_FPS=1: frame rate and worst frame every 5 s, as in the OpenGL and Vulkan renderers.
++// On iOS the lines are buffered in memory and flushed when the app backgrounds instead of writing
++// to the unbuffered log file during play (which stalled frames for 60-200 ms every window).
++#ifdef HOST_IOS
++// The windows are held as raw numbers and formatted/written when the app goes to the background, so the
++// render thread does no formatting or file I/O for diagnostics.
++#define FPS_LOG_WINDOWS 512
++static pthread_mutex_t fps_mutex = PTHREAD_MUTEX_INITIALIZER;
++static struct {
++    double elapsed;
++    unsigned long long frames, worst_us, worst_at_us;
++} fps_windows[FPS_LOG_WINDOWS];
++static unsigned fps_window_count;
++void rt_fps_flush(void) {
++    pthread_mutex_lock(&fps_mutex);
++    for (unsigned i = 0; i < fps_window_count; i++) {
++        double elapsed = fps_windows[i].elapsed;
++        rt_log("[d3d11] %.1f fps, avg %.2f ms, worst %.2f ms at %.2f s\n", fps_windows[i].frames / elapsed,
++               elapsed * 1000.0 / (double)fps_windows[i].frames, fps_windows[i].worst_us / 1000.0,
++               fps_windows[i].worst_at_us / 1e6);
++    }
++    fps_window_count = 0;
++    pthread_mutex_unlock(&fps_mutex);
++}
++static void start_fps_log(void) {
++}
++#else
++static void start_fps_log(void) {
++}
++#endif
++static void log_frame(void) {
++    static int enabled = -1;
++    if (enabled < 0)
++        enabled = getenv("RT_FPS") != NULL;
++    if (!enabled)
++        return;
++    static struct timespec window_start, last;
++    static unsigned long long frames, worst_us, worst_at_us;
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    if (!window_start.tv_sec) {
++        window_start = last = now;
++        return;
++    }
++    long long delta_us = (long long)(now.tv_sec - last.tv_sec) * 1000000 + (now.tv_nsec - last.tv_nsec) / 1000;
++    unsigned long long us = delta_us > 0 ? (unsigned long long)delta_us : 0;
++    if (us > worst_us) {
++        worst_us = us;
++        worst_at_us = (unsigned long long)((now.tv_sec - window_start.tv_sec) * 1000000LL +
++                                           (now.tv_nsec - window_start.tv_nsec) / 1000);
++    }
++    last = now;
++    frames++;
++    double elapsed = (double)(now.tv_sec - window_start.tv_sec) + (double)(now.tv_nsec - window_start.tv_nsec) / 1e9;
++    if (elapsed < 5.0)
++        return;
++#ifdef HOST_IOS
++    if (pthread_mutex_trylock(&fps_mutex) == 0) {
++        if (fps_window_count < FPS_LOG_WINDOWS) {
++            fps_windows[fps_window_count].elapsed = elapsed;
++            fps_windows[fps_window_count].frames = frames;
++            fps_windows[fps_window_count].worst_us = worst_us;
++            fps_windows[fps_window_count].worst_at_us = worst_at_us;
++            fps_window_count++;
++        }
++        pthread_mutex_unlock(&fps_mutex);
++    }
++#else
++    rt_log("[d3d11] %.1f fps, avg %.2f ms, worst %.2f ms\n", frames / elapsed, elapsed * 1000.0 / (double)frames,
++           worst_us / 1000.0);
++#endif
++    window_start = last = now;
++    frames = 0;
++    worst_us = 0;
++    worst_at_us = 0;
++}
++#ifdef HOST_IOS
++// RT_MEMWATCH=1 on iOS logs the process footprint and how much memory is left before the system's limit every 5 s,
++// on a thread of its own so the last line before a memory kill shows where the process was. (Kept separate from
++// RT_FPS so frame-rate measurement does not take malloc statistics.)
++void rt_memory_snapshot(const char *reason) {
++    task_vm_info_data_t info;
++    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
++    memset(&info, 0, sizeof info);
++    unsigned long long footprint = 0, internal = 0, external = 0, device = 0, resident = 0, compressed = 0;
++    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
++        footprint = info.phys_footprint;
++        internal = info.internal;
++        external = info.external;
++        device = info.device;
++        resident = info.resident_size;
++        compressed = info.compressed;
++    }
++    size_t relieved = 0;
++    if (footprint > (2300ull << 20) || strstr(reason, "MemoryWarning"))
++        relieved = malloc_zone_pressure_relief(NULL, 0);
++    malloc_statistics_t stats;
++    memset(&stats, 0, sizeof stats);
++    malloc_zone_statistics(NULL, &stats);
++    size_t left = os_proc_available_memory();
++    rt_log("[mem] %s: footprint %llu MB (internal %llu, external %llu, device %llu, resident %llu, compressed %llu), "
++           "malloc in use %llu MB (max %llu, allocated %llu), relieved %llu MB, %llu MB left\n",
++           reason, footprint >> 20, internal >> 20, external >> 20, device >> 20, resident >> 20,
++           compressed >> 20, (unsigned long long)(stats.size_in_use >> 20),
++           (unsigned long long)(stats.max_size_in_use >> 20), (unsigned long long)(stats.size_allocated >> 20),
++           (unsigned long long)(relieved >> 20), left == SIZE_MAX ? 0 : (unsigned long long)(left >> 20));
++#if RT_TRACE
++    extern void rt_vm_report(const char *reason);
++    extern void rt_dump_threads(const char *why);
++    rt_vm_report(reason);
++    if (strstr(reason, "MemoryWarning"))
++        rt_dump_threads(reason);
++#endif
++}
++static void *memory_watch(void *unused) {
++    (void)unused;
++    for (;;) {
++        sleep(5);
++        rt_memory_snapshot("footprint");
++    }
++    return NULL;
++}
++static void start_memory_watch(void) {
++    if (!getenv("RT_MEMWATCH"))
++        return;
++    pthread_t thread;
++    if (!pthread_create(&thread, NULL, memory_watch, NULL))
++        pthread_detach(thread);
++}
++#else
++static void start_memory_watch(void) {
++}
++#endif
++
++static int is_swapchain_present(const char *name) {
++    return name && (!strcmp(name, "IDXGISwapChain::Present") || !strcmp(name, "IDXGISwapChain1::Present") ||
++                    !strcmp(name, "IDXGISwapChain2::Present") || !strcmp(name, "IDXGISwapChain3::Present") ||
++                    !strcmp(name, "IDXGISwapChain4::Present") || !strcmp(name, "IDXGISwapChain1::Present1") ||
++                    !strcmp(name, "IDXGISwapChain2::Present1") || !strcmp(name, "IDXGISwapChain3::Present1") ||
++                    !strcmp(name, "IDXGISwapChain4::Present1"));
++}
++
+ static int is_adopted(void *vtable, const BridgeInterface *interface) {
+     size_t slot = slot_of((uint64_t)(uintptr_t)vtable ^ (uint64_t)(uintptr_t)interface, ADOPTED_SLOTS);
+     for (;; slot = (slot + 1) & (ADOPTED_SLOTS - 1)) {
+@@ -180,6 +346,14 @@ static void adopt_object(void *object, const BridgeInterface *interface) {
+     void **vtable = *(void ***)object;
+     if (is_adopted(vtable, interface))
+         return;
++    if (!strcmp(interface->name, "ID3D11Device") || !strcmp(interface->name, "ID3D11DeviceContext") ||
++        !strcmp(interface->name, "IDXGISwapChain")) {
++#if RT_TRACE
++        rt_log("[d3d11] adopt %s object=%p vtable=%p methods=%d\n", interface->name, object, vtable,
++               interface->method_count);
++        track_object(object);
++#endif
++    }
+     pthread_mutex_lock(&adopt_lock);
+     if (!is_adopted(vtable, interface)) {
+         for (int k = 0; k < interface->method_count; k++)
+@@ -198,6 +372,13 @@ static void adopt_object(void *object, const BridgeInterface *interface) {
+     pthread_mutex_unlock(&adopt_lock);
+ }
+ 
++static void bridge_hold(void *object) {
++    if (!object)
++        return;
++    void **vtable = *(void ***)object;
++    ((uint32_t (*)(void *))vtable[1])(object);
++}
++
+ // The objects a call handed back in objects[0..count), each NULL or an `interface`.
+ static void bridge_adopt(void **objects, unsigned count, const BridgeInterface *interface) {
+     if (!objects)
+@@ -212,10 +393,93 @@ static void bridge_adopt_by_iid(const GUID *iid, void **object);
+ // The game called `target`, an address that is no guest function. Answers whether it was one of DXMT's.
+ static int call_known_function(CPU *c, uint64_t target) {
+     KnownFunction *function = find_known(target);
+-    if (!function)
++    if (!function) {
++        static int misses;
++        if (__sync_fetch_and_add(&misses, 1) < 16)
++            rt_log("[d3d11] unknown host target %p (known=%d)\n", (void *)(uintptr_t)target, known_count);
+         return 0;
++    }
++#if RT_TRACE
++    int traced = 0;
++    int refcount = 0;
++    if (function->name && (strstr(function->name, "::AddRef") || strstr(function->name, "::Release"))) {
++        refcount = 1;
++        for (int i = 0; i < tracked_count; i++)
++            if (tracked[i] == (void *)(uintptr_t)c->rcx) {
++                traced = 1;
++                break;
++            }
++    }
++    static int call_logs;
++    int log_call = !refcount && call_logs < 400 && __sync_fetch_and_add(&call_logs, 1) < 400;
++    uint64_t self = c->rcx, arg1 = c->rdx, arg2 = c->r8;
++    if (function->name && !strcmp(function->name, "ID3D11Device::CreateTexture2D") && arg1) {
++        uint64_t d = arg1;
++        rt_log("[d3d11] CreateTexture2D desc %ux%u mips=%u array=%u fmt=%u sample=%u/%u usage=%u bind=0x%x cpu=0x%x misc=0x%x\n",
++               rd32(d + 0), rd32(d + 4), rd32(d + 8), rd32(d + 12), rd32(d + 16), rd32(d + 20), rd32(d + 24),
++               rd32(d + 28), rd32(d + 32), rd32(d + 36), rd32(d + 40));
++        static _Atomic unsigned long long tex_pixels;
++        static _Atomic unsigned long long tex_report = 256ull << 20;
++        unsigned long long pixels = (unsigned long long)rd32(d) * rd32(d + 4);
++        unsigned long long total = atomic_fetch_add(&tex_pixels, pixels) + pixels;
++        if (pixels >= (16ull << 20) || total >= atomic_load(&tex_report)) {
++            rt_log("[mem] texture +%llux%llu fmt=%u, %llu MP total (w*h, before mips)\n",
++                   (unsigned long long)rd32(d), (unsigned long long)rd32(d + 4), rd32(d + 16), total >> 20);
++            atomic_store(&tex_report, total + (256ull << 20));
++        }
++    }
++    if (function->name && !strcmp(function->name, "ID3D11Device::CreateBuffer") && arg1) {
++        uint64_t d = arg1;
++        static _Atomic unsigned long long buffer_bytes;
++        static _Atomic unsigned long long buffer_report = 256ull << 20;
++        unsigned long long bytes = rd32(d);
++        unsigned long long total = atomic_fetch_add(&buffer_bytes, bytes) + bytes;
++        if (bytes >= (16ull << 20) || total >= atomic_load(&buffer_report)) {
++            rt_log("[mem] buffer +%llu bytes bind=0x%x, %llu MB total\n", bytes, rd32(d + 8), total >> 20);
++            atomic_store(&buffer_report, total + (256ull << 20));
++        }
++    }
++    if (function->name && !strcmp(function->name, "IDXGIFactory1::CreateSwapChain") && arg2) {
++        uint64_t d = arg2;
++        rt_log("[d3d11] CreateSwapChain desc %ux%u fmt=%u sample=%u/%u usage=0x%x count=%u windowed=%u swap=%u flags=0x%x\n",
++               rd32(d + 0), rd32(d + 4), rd32(d + 16), rd32(d + 28), rd32(d + 32), rd32(d + 36), rd32(d + 40),
++               rd32(d + 56), rd32(d + 60), rd32(d + 64));
++    }
++    if (function->name && !strcmp(function->name, "ID3D11Device::CreateDepthStencilView") && arg2) {
++        uint64_t d = arg2;
++        rt_log("[d3d11] CreateDepthStencilView resource=%p desc fmt=%u dim=%u flags=0x%x\n", (void *)(uintptr_t)arg1,
++               rd32(d + 0), rd32(d + 4), rd32(d + 8));
++    }
++#endif
+     function->shim(c, target);
+     c->rsp += 8;   // the return address the game's call pushed
++    // DXGI_PRESENT_TEST (1) tests for occlusion without presenting, so it is not a frame.
++    if (is_swapchain_present(function->name) && !(c->r8 & 1))
++        log_frame();
++#if RT_TRACE
++    if (function->name && !strcmp(function->name, "ID3D11Texture2D::GetDesc") && arg1) {
++        uint64_t d = arg1;
++        rt_log("[d3d11] Texture2D::GetDesc this=%p -> %ux%u mips=%u array=%u fmt=%u sample=%u/%u usage=%u bind=0x%x\n",
++               (void *)(uintptr_t)self, rd32(d + 0), rd32(d + 4), rd32(d + 8), rd32(d + 12), rd32(d + 16),
++               rd32(d + 20), rd32(d + 24), rd32(d + 28), rd32(d + 32));
++    }
++    if (function->name && !strcmp(function->name, "IDXGISwapChain::GetDesc") && arg1) {
++        uint64_t d = arg1;
++        rt_log("[d3d11] SwapChain::GetDesc this=%p hresult=0x%llx -> %ux%u fmt=%u sample=%u/%u count=%u windowed=%u swap=%u\n",
++               (void *)(uintptr_t)self, (unsigned long long)c->rax, rd32(d + 0), rd32(d + 4), rd32(d + 16),
++               rd32(d + 28), rd32(d + 32), rd32(d + 40), rd32(d + 56), rd32(d + 60));
++    }
++    if (log_call)
++        rt_log("[d3d11] call %s this=%p a1=0x%llx a2=0x%llx -> 0x%llx\n", function->name,
++               (void *)(uintptr_t)self, (unsigned long long)arg1, (unsigned long long)arg2,
++               (unsigned long long)c->rax);
++    if (traced) {
++        static int trace_logs;
++        if (__sync_fetch_and_add(&trace_logs, 1) < 120)
++            rt_log("[d3d11] %s(%p) -> %llu\n", function->name, (void *)(uintptr_t)self,
++                   (unsigned long long)c->rax);
++    }
++#endif
+     return 1;
+ }
+ 
+@@ -332,6 +596,19 @@ static void *open_library(const char *folder, const char *name) {
      return library;
  }
  
@@ -825,32 +2336,1149 @@ index e2f46de..d500d31 100644
 +    host_create_factory1 = CreateDXGIFactory1;
 +    host_create_factory2 = CreateDXGIFactory2;
 +    rt_unknown_call = call_known_function;
-+    rt_log("[d3d11] Direct3D 11 on DXMT, statically linked\n");
++    rt_log("[d3d11] Direct3D 11 on DXMT, statically linked (bridge %p)\n", (void *)call_known_function);
++    start_memory_watch();
++    start_fps_log();
 +}
 +#else
  static void open_libraries(void) {
      char folder[PATH_MAX];
      if (!find_dxmt_folder(folder, sizeof folder)) {
-@@ -352,6 +363,7 @@ static void open_libraries(void) {
+@@ -351,7 +628,10 @@ static void open_libraries(void) {
+     host_create_factory2 = (CreateFactory2Function)dlsym(dxgi, "CreateDXGIFactory2");
      rt_unknown_call = call_known_function;
      rt_log("[d3d11] Direct3D 11 on DXMT, from %s\n", folder);
++    start_memory_watch();
++    start_fps_log();
  }
 +#endif
  
  // ---------------- the game's window ----------------
  // A swap chain presents to a window. DXMT was written for Wine, and gets a window's Metal layer from Wine's Mac
+@@ -417,6 +697,7 @@ int dxmt_host_window_size(void *window, uint32_t *width, uint32_t *height) {
+     int client_height;
+     if (!rt_window_client_size((uint64_t)(uintptr_t)window, &client_width, &client_height))
+         return 0;
++    rt_log("[d3d11] host window size hwnd=%p -> %dx%d\n", window, client_width, client_height);
+     *width = (uint32_t)client_width;
+     *height = (uint32_t)client_height;
+     return 1;
+@@ -465,7 +746,15 @@ void I_d3d11_dll_D3D11CreateDevice(CPU *c) {
+     HRESULT result = host_create_device(ARGUMENT(IDXGIAdapter *, 0), ARGUMENT(D3D_DRIVER_TYPE, 1), ARGUMENT(HMODULE, 2),
+                                         ARGUMENT(UINT, 3), ARGUMENT(const D3D_FEATURE_LEVEL *, 4), ARGUMENT(UINT, 5),
+                                         ARGUMENT(UINT, 6), device, ARGUMENT(D3D_FEATURE_LEVEL *, 8), context);
++    rt_log("[d3d11] D3D11CreateDevice result=0x%08x device=%p context=%p\n", (unsigned)result,
++           device ? (void *)*device : NULL, context ? (void *)*context : NULL);
+     if (SUCCEEDED(result)) {
++        // The runtime holds its own references: the game's renderer releases its probe device and
++        // some paths use the device/context globals after an unbalanced Release; keep DXMT objects alive.
++        if (device)
++            bridge_hold(*device);
++        if (context)
++            bridge_hold(*context);
+         bridge_adopt((void **)device, 1, &I_ID3D11Device);
+         bridge_adopt((void **)context, 1, &I_ID3D11DeviceContext);
+     }
+@@ -487,7 +776,15 @@ void I_d3d11_dll_D3D11CreateDeviceAndSwapChain(CPU *c) {
+         ARGUMENT(IDXGIAdapter *, 0), ARGUMENT(D3D_DRIVER_TYPE, 1), ARGUMENT(HMODULE, 2), ARGUMENT(UINT, 3),
+         ARGUMENT(const D3D_FEATURE_LEVEL *, 4), ARGUMENT(UINT, 5), ARGUMENT(UINT, 6),
+         ARGUMENT(const DXGI_SWAP_CHAIN_DESC *, 7), swap_chain, device, ARGUMENT(D3D_FEATURE_LEVEL *, 10), context);
++    rt_log("[d3d11] D3D11CreateDeviceAndSwapChain result=0x%08x swap=%p device=%p context=%p\n", (unsigned)result,
++           swap_chain ? (void *)*swap_chain : NULL, device ? (void *)*device : NULL, context ? (void *)*context : NULL);
+     if (SUCCEEDED(result)) {
++        if (swap_chain)
++            bridge_hold(*swap_chain);
++        if (device)
++            bridge_hold(*device);
++        if (context)
++            bridge_hold(*context);
+         bridge_adopt((void **)swap_chain, 1, &I_IDXGISwapChain);
+         bridge_adopt((void **)device, 1, &I_ID3D11Device);
+         bridge_adopt((void **)context, 1, &I_ID3D11DeviceContext);
+diff --git a/win64/runtime/optional/d3dcompiler_reflect.c b/win64/runtime/optional/d3dcompiler_reflect.c
+index 6f002eb..7cbef3b 100644
+--- a/win64/runtime/optional/d3dcompiler_reflect.c
++++ b/win64/runtime/optional/d3dcompiler_reflect.c
+@@ -20,6 +20,7 @@
+ 
+ #define S_OK 0
+ #define S_FALSE 1
++#define E_NOTIMPL 0x80004001u
+ #define E_FAIL 0x80004005u
+ #define E_NOINTERFACE 0x80004002u
+ #define E_INVALIDARG 0x80070057u
+@@ -453,6 +454,15 @@ static const uint8_t IID_IUnknown[16] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x
+ // {8d536ca1-0cca-4956-a837-786963755584}
+ static const uint8_t IID_ID3D11ShaderReflection[16] = { 0xA1, 0x6C, 0x53, 0x8D, 0xCA, 0x0C, 0x56, 0x49,
+                                                         0xA8, 0x37, 0x78, 0x69, 0x63, 0x75, 0x55, 0x84 };
++// d3dcompiler_42/43 used earlier IIDs for the same reflection interface; accept them too.
++static const uint8_t IID_ID3D11ShaderReflection_42[16] = { 0x86, 0x74, 0xF2, 0x17, 0x42, 0xA3, 0x10, 0x4D,
++                                                          0x88, 0x42, 0xAB, 0x08, 0x74, 0xE7, 0xF6, 0x70 };
++static const uint8_t IID_ID3D11ShaderReflection_43[16] = { 0x19, 0x37, 0x23, 0x0A, 0x60, 0x39, 0x78, 0x45,
++                                                          0x9D, 0x7C, 0x20, 0x3B, 0x8B, 0x1D, 0x9C, 0xC1 };
++static int is_shader_reflection_iid(const void *iid) {
++    return !memcmp(iid, IID_ID3D11ShaderReflection, 16) || !memcmp(iid, IID_ID3D11ShaderReflection_42, 16) ||
++           !memcmp(iid, IID_ID3D11ShaderReflection_43, 16);
++}
+ 
+ static Reflection *reflection_of(CPU *c) {
+     return PTR(A0);
+@@ -489,7 +499,7 @@ static void reflection_QueryInterface(CPU *c) {
+         RET(E_INVALIDARG);
+         return;
+     }
+-    if (!memcmp(PTR(interface_id), IID_ID3D11ShaderReflection, 16) || !memcmp(PTR(interface_id), IID_IUnknown, 16)) {
++    if (!memcmp(PTR(interface_id), IID_IUnknown, 16) || is_shader_reflection_iid(PTR(interface_id))) {
+         atomic_fetch_add(&reflection_of(c)->references, 1);
+         wr64(out, A0);
+         RET(S_OK);
+@@ -730,6 +740,55 @@ static void type_NotImplemented(CPU *c) {
+     RET(E_FAIL);
+ }
+ 
++// ---- ID3D10Blob (D3D10CreateBlob): a byte buffer returned by compiler APIs ----
++typedef struct {
++    uint64_t vtable;
++    atomic_uint references;
++    uint8_t *bytes;
++    uint64_t size;
++} Blob;
++static uint64_t blob_vtable[5];
++// {8ba5fb08-5195-40e2-ac58-0d989c3a0102}
++static const uint8_t IID_ID3D10Blob[16] = { 0x08, 0xFB, 0xA5, 0x8B, 0x95, 0x51, 0xE2, 0x40,
++                                            0xAC, 0x58, 0x0D, 0x98, 0x9C, 0x3A, 0x01, 0x02 };
++static Blob *blob_of(CPU *c) {
++    return PTR(A0);
++}
++static void blob_QueryInterface(CPU *c) {
++    uint64_t interface_id = A1;
++    uint64_t out = A2;
++    if (!out) {
++        RET(E_INVALIDARG);
++        return;
++    }
++    if (!memcmp(PTR(interface_id), IID_ID3D10Blob, 16) || !memcmp(PTR(interface_id), IID_IUnknown, 16)) {
++        atomic_fetch_add(&blob_of(c)->references, 1);
++        wr64(out, A0);
++        RET(S_OK);
++        return;
++    }
++    wr64(out, 0);
++    RET(E_NOINTERFACE);
++}
++static void blob_AddRef(CPU *c) {
++    RET(atomic_fetch_add(&blob_of(c)->references, 1) + 1);
++}
++static void blob_Release(CPU *c) {
++    Blob *blob = blob_of(c);
++    uint32_t left = atomic_fetch_sub(&blob->references, 1) - 1;
++    if (!left) {
++        free(blob->bytes);
++        free(blob);
++    }
++    RET(left);
++}
++static void blob_GetBufferPointer(CPU *c) {
++    RET(G(blob_of(c)->bytes));
++}
++static void blob_GetBufferSize(CPU *c) {
++    RET(blob_of(c)->size);
++}
++
+ static void fill_vtable(uint64_t *vtable, const gfn *methods, int count, const char *name) {
+     for (int i = 0; i < count; i++)
+         vtable[i] = rt_host_fn(methods[i], name);
+@@ -781,6 +840,9 @@ static void build_vtables(void) {
+     fill_vtable(buffer_vtable, buffer_methods, 3, "ID3D11ShaderReflectionConstantBuffer");
+     fill_vtable(variable_vtable, variable_methods, 4, "ID3D11ShaderReflectionVariable");
+     fill_vtable(type_vtable, type_methods, 11, "ID3D11ShaderReflectionType");
++    static const gfn blob_methods[5] = { blob_QueryInterface, blob_AddRef, blob_Release, blob_GetBufferPointer,
++                                         blob_GetBufferSize };
++    fill_vtable(blob_vtable, blob_methods, 5, "ID3D10Blob");
+     invalid_buffer.vtable = G(buffer_vtable);
+     invalid_variable.vtable = G(variable_vtable);
+     invalid_type.vtable = G(type_vtable);
+@@ -815,8 +877,14 @@ void I_d3dcompiler_47_dll_D3DReflect(CPU *c) {
+         return;
+     }
+     wr64(out, 0);
+-    if (!interface_id || memcmp(PTR(interface_id), IID_ID3D11ShaderReflection, 16)) {
+-        rt_log("[d3dcompiler] D3DReflect: only ID3D11ShaderReflection is implemented\n");
++    if (!interface_id || !is_shader_reflection_iid(PTR(interface_id))) {
++        if (interface_id) {
++            const uint8_t *iid = PTR(interface_id);
++            rt_log("[d3dcompiler] D3DReflect: unsupported interface "
++                   "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}\n",
++                   (unsigned)(iid[0] | iid[1] << 8 | iid[2] << 16 | iid[3] << 24), iid[4] | iid[5] << 8,
++                   iid[6] | iid[7] << 8, iid[8], iid[9], iid[10], iid[11], iid[12], iid[13], iid[14], iid[15]);
++        }
+         RET(E_NOINTERFACE);
+         return;
+     }
+@@ -832,3 +900,46 @@ void I_d3dcompiler_47_dll_D3DReflect(CPU *c) {
+     wr64(out, G(reflection));
+     RET(S_OK);
+ }
++
++// D3DReflect has the same signature in d3dcompiler_42 and _47.
++void I_d3dcompiler_42_dll_D3DReflect(CPU *c) {
++    I_d3dcompiler_47_dll_D3DReflect(c);
++}
++
++// D3DDisassemble(data, size, flags, comments, **disassembly)
++void I_d3dcompiler_42_dll_D3DDisassemble(CPU *c) {
++    static int logs;
++    uint64_t out = AN(4);
++    if (out)
++        wr64(out, 0);
++    if (logs++ < 4)
++        rt_log("[d3dcompiler] D3DDisassemble called (size=%llu flags=%u); no disassembler\n",
++               (unsigned long long)A1, (unsigned)A2);
++    RET(E_NOTIMPL);
++}
++
++// D3D10CreateBlob(size, **blob)
++void I_d3d10_dll_D3D10CreateBlob(CPU *c) {
++    uint64_t size = A0;
++    uint64_t out = A1;
++    pthread_once(&vtables_once, build_vtables);
++    if (!out) {
++        RET(E_INVALIDARG);
++        return;
++    }
++    wr64(out, 0);
++    Blob *blob = calloc(1, sizeof *blob);
++    uint8_t *bytes = calloc(1, size ? (size_t)size : 1);
++    if (!blob || !bytes) {
++        free(blob);
++        free(bytes);
++        RET(E_OUTOFMEMORY);
++        return;
++    }
++    blob->vtable = G(blob_vtable);
++    atomic_init(&blob->references, 1);
++    blob->bytes = bytes;
++    blob->size = size;
++    wr64(out, G(blob));
++    RET(S_OK);
++}
+diff --git a/win64/runtime/rt.c b/win64/runtime/rt.c
+index 63931e2..e90b9e9 100644
+--- a/win64/runtime/rt.c
++++ b/win64/runtime/rt.c
+@@ -19,9 +19,58 @@
+ #include "host/process.h"
+ #include <crt_externs.h>
+ #include <unistd.h>
++#if defined(HOST_IOS)
++#include <mach-o/dyld.h>
++#include <mach-o/loader.h>
++#endif
+ 
+ int rt_strict;   // RT_STRICT=1: abort on unimplemented imports
+ 
++// ---------------- guest allocation accounting ----------------
++// RT_MEMALLOC=1: logs every 64 MB a guest caller accumulates (through any allocator entry point), so a memory
++// spike made of thousands of small blocks still names its guest caller.
++#if RT_TRACE
++#define MEM_SITES 64
++static struct {
++    uint64_t caller;
++    uint64_t bytes;
++    uint64_t next_report;
++} mem_sites[MEM_SITES];
++static pthread_mutex_t mem_sites_mutex = PTHREAD_MUTEX_INITIALIZER;
++void rt_mem_alloc_note(const char *op, size_t size, uint64_t caller) {
++    static int enabled = -1;
++    if (enabled < 0)
++        enabled = getenv("RT_MEMALLOC") != NULL;
++    if (!enabled || !size)
++        return;
++    pthread_mutex_lock(&mem_sites_mutex);
++    int k = -1;
++    for (int i = 0; i < MEM_SITES; i++)
++        if (mem_sites[i].caller == caller) {
++            k = i;
++            break;
++        }
++        else if (!mem_sites[i].caller) {
++            mem_sites[i].caller = caller;
++            mem_sites[i].next_report = 32ull << 20;
++            k = i;
++            break;
++        }
++    if (k < 0) {   // table full: attribute to the last slot so the total is not lost
++        k = MEM_SITES - 1;
++        if (!mem_sites[k].next_report)
++            mem_sites[k].next_report = 32ull << 20;
++    }
++    mem_sites[k].bytes += size;
++    if (mem_sites[k].bytes >= mem_sites[k].next_report) {
++        rt_log("[mem] %s total %llu MB from 0x%llx\n", op, (unsigned long long)(mem_sites[k].bytes >> 20),
++               (unsigned long long)mem_sites[k].caller);
++        mem_sites[k].next_report = mem_sites[k].bytes + (64ull << 20);
++    }
++    pthread_mutex_unlock(&mem_sites_mutex);
++}
++#endif
++
+ // ---------------- logging ----------------
+ // RT_LOGTIME=1: prefix lines with seconds since start (for timing startup phases)
+ FILE *rt_log_copy;   // launched from a terminal: the log file as well (boot.c)
+@@ -412,6 +461,32 @@ __attribute__((constructor(101))) static void reserve_guest_range(void) {
+     if (mapped != MAP_FAILED)
+         munmap(mapped, gimage_size);
+ }
++#if defined(HOST_IOS)
++// On iOS, a launch can fail if another image already occupies the fixed guest range (dyld ASLR). Log which images
++// are in the way so the collision can be attributed if it recurs.
++static void log_dyld_images(uint64_t lo, uint64_t hi) {
++    uint32_t count = _dyld_image_count();
++    for (uint32_t i = 0; i < count; i++) {
++        const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(i);
++        if (!header || header->magic != MH_MAGIC_64)
++            continue;
++        uint64_t slide = (uint64_t)_dyld_get_image_vmaddr_slide(i);
++        const char *name = _dyld_get_image_name(i);
++        const struct load_command *command = (const struct load_command *)(header + 1);
++        for (uint32_t c = 0; c < header->ncmds; c++) {
++            if (command->cmd == LC_SEGMENT_64) {
++                const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
++                uint64_t start = segment->vmaddr + slide;
++                uint64_t end = start + segment->vmsize;
++                if (start < hi && end > lo)
++                    rt_log("    image %s %llx-%llx\n", name ? name : "?", (unsigned long long)start,
++                           (unsigned long long)end);
++            }
++            command = (const struct load_command *)((const char *)command + command->cmdsize);
++        }
++    }
++}
++#endif
+ // The image must sit at its preferred base: translated code uses absolute addresses.
+ void rt_load_image(const char *path) {
+     void *want = (void *)(uintptr_t)gimage_base;
+@@ -434,6 +509,9 @@ void rt_load_image(const char *path) {
+             address += size;
+         }
+         rt_log("    RT_FIXED_LAYOUT=%s\n", getenv("RT_FIXED_LAYOUT") ? getenv("RT_FIXED_LAYOUT") : "(unset)");
++#if defined(HOST_IOS)
++        log_dyld_images(gimage_base, gimage_base + gimage_size);
++#endif
+         exit(1);
+     }
+     FILE *file = fopen(path, "rb");
+@@ -690,7 +768,10 @@ void rt_module_call(CPU *c, const GModule *module, uint64_t addr) {
+             snprintf(win, sizeof win, "%s\\%s.dll", rt_exe_win_dir(), module->name);
+             char *host = rt_module_file(module, win);
+             CPU save = *c;   // DllMain runs on this CPU: keep the call's argument registers
+-            if (host && rt_load_module(module, host) && module->entry) {
++            int loaded = host && rt_load_module(module, host);
++            if (!loaded)
++                rt_log("[rt] %s: could not load module (host=%s, win=%s)\n", module->name, host ? host : "(null)", win);
++            else if (module->entry) {
+                 uint64_t args[3] = { module->base, DLL_PROCESS_ATTACH, 0 };   // DllMain(module, reason, reserved)
+                 guest_call(c, module->entry, 3, args);
+             }
+@@ -701,7 +782,8 @@ void rt_module_call(CPU *c, const GModule *module, uint64_t addr) {
+     }
+     gfn function = rt_find_func(addr);
+     if (!function) {
+-        rt_log("[rt] %s: export 0x%llx not translated\n", module->name, (unsigned long long)addr);
++        rt_log("[rt] %s: export 0x%llx not translated (loaded=%d, nfuncs=%d)\n", module->name,
++               (unsigned long long)addr, rt_module_loaded(module), module->nfuncs);
+         abort();
+     }
+     function(c);
+@@ -837,6 +919,7 @@ static void crash(int sig, siginfo_t *info, void *context_arg) {
+     signal(sig, SIG_DFL);
+ }
+ 
++static void watchdog_start(void);
+ // every thread gets an alternate signal stack so stack overflows are still reported
+ void rt_thread_signals(void) {
+     stack_t alt_stack;
+@@ -857,6 +940,7 @@ void rt_init(void) {
+     sigaction(SIGILL, &action, NULL);
+     sigaction(SIGFPE, &action, NULL);
+     sigaction(SIGABRT, &action, NULL);
++    watchdog_start();
+ }
+ 
+ // The translated code needs the guest image at 0x140000000. With ASLR the host binary can land
+@@ -889,6 +973,32 @@ void rt_reexec_fixed_layout(char **argv) {
+     rt_log("[rt] re-exec without ASLR failed; continuing\n");
+ }
+ 
++void h_describe_waits(uint32_t tid, char *out, size_t size);   // handles.c
++#if RT_TRACE
++// Dump every guest thread's current function and stacks on demand (memory warning, diagnostics).
++void rt_dump_threads(const char *why) {
++    rt_log("[threads] ---- %s: %d CPUs ----\n", why, cpu_count);
++    for (int i = 0; i < cpu_count && i < MAX_CPUS; i++) {
++        CPU *c = all_cpus[i];
++        if (!c || !c->gsbase)
++            continue;
++        uint32_t tid = rd32(c->gsbase + TEB_THREAD_ID);
++        char waits[256];
++        h_describe_waits(tid, waits, sizeof waits);
++        rt_log("[threads] tid %u fn %llx%s stack:", tid, (unsigned long long)c->fn, waits);
++        int found = 0;
++        for (uint64_t slot = c->rsp;
++             slot >= c->stack_lo && slot < c->stack_hi && slot < c->rsp + 0x1000 && found < 12; slot += 8) {
++            uint64_t value = rd64(slot);
++            if (value >= gimage_base + 0x1000 && value < gimage_base + gimage_size) {
++                rt_log(" %llx", (unsigned long long)value);
++                found++;
++            }
++        }
++        rt_log("\n");
++    }
++}
++#endif
+ // ---------------- watchdog (RT_WATCHDOG=seconds): periodic dump of what every guest thread is doing ----------------
+ // Reads other threads' CPU state without stopping them (racy, for debugging only).
+ void h_describe_waits(uint32_t tid, char *out, size_t size);   // handles.c
+@@ -919,7 +1029,7 @@ static void *watchdog(void *arg) {
+     }
+     return NULL;
+ }
+-__attribute__((constructor)) static void watchdog_start(void) {
++static void watchdog_start(void) {
+     const char *seconds = getenv("RT_WATCHDOG");
+     if (!seconds || atoi(seconds) <= 0)
+         return;
 diff --git a/win64/runtime/rt.h b/win64/runtime/rt.h
-index e948552..16c5d02 100644
+index e948552..19e6581 100644
 --- a/win64/runtime/rt.h
 +++ b/win64/runtime/rt.h
-@@ -72,6 +72,7 @@ void rt_register_module_tls(const GModule *m, uint64_t start, uint64_t end, uint
+@@ -42,6 +42,8 @@ gfn rt_find_func(uint64_t address);
+ // pops the return address the game pushed and returns 1, or returns 0 for an address that isn't its own.
+ extern int (*rt_unknown_call)(CPU *c, uint64_t target);
+ void rt_backtrace(CPU *c);
++// Per-caller allocation accounting for RT_MEMALLOC=1 (diagnosing a memory-limit kill).
++void rt_mem_alloc_note(const char *op, size_t size, uint64_t caller);
+ CPU *cpu_new(uint64_t stack_size);
+ uint64_t guest_call(CPU *c, uint64_t addr, int nargs, const uint64_t *args);
+ 
+@@ -72,6 +74,8 @@ void rt_register_module_tls(const GModule *m, uint64_t start, uint64_t end, uint
  void rt_module_tls_attach(const GModule *m);
  // msvcp.c: the address of an object imported as data ("dll!name"), or 0 for a function
  uint64_t rt_data_import(const char *name);
 +uint64_t rt_msvcr_data_import(const char *name);
++void rt_msvcr_set_cmdline(uint64_t acmdln, uint64_t wcmdln);
  // rt.c: the Windows folder the exe is in (win_dir, or a folder below it)
  const char *rt_exe_win_dir(void);
  // rt.c: $RT_MODULE_DIR/<name>.dll, else win mapped to the host
+diff --git a/win64/runtime/steam.c b/win64/runtime/steam.c
+index 7749fba..e2401f5 100644
+--- a/win64/runtime/steam.c
++++ b/win64/runtime/steam.c
+@@ -15,10 +15,14 @@
+ #include "cocoa.h"
+ #include "host/process.h"
+ #include "host/time.h"
++#include <dirent.h>
+ #include <dlfcn.h>
++#include <errno.h>
+ #include <limits.h>
+ #include <pthread.h>
++#include <sys/stat.h>
+ #include <time.h>
++#include <unistd.h>
+ 
+ #define NSLOTS 96
+ // ISteamRemoteStorage: unless rt_game.steam_remote_storage, every method answers 0 (cloud disabled, no files), so
+@@ -1038,7 +1042,215 @@ __attribute__((weak)) const char *rt_steam_storage_name(int op, const char *name
+             return;                                                                                                    \
+         }                                                                                                              \
+     }
++// ---------------- offline RemoteStorage: local stand-in for Steam Cloud ----------------
++static pthread_once_t rs_once = PTHREAD_ONCE_INIT;
++static pthread_mutex_t rs_mutex = PTHREAD_MUTEX_INITIALIZER;
++static char rs_root[PATH_MAX];
++static char **rs_names;
++static int32_t *rs_sizes;
++static int rs_count;
++static int rs_op_logs;
++
++static void rs_mkdirs(const char *path) {
++    char folder[PATH_MAX];
++    size_t length = strlen(path);
++    if (length >= sizeof folder)
++        return;
++    memcpy(folder, path, length + 1);
++    for (char *cursor = folder + 1; *cursor; cursor++)
++        if (*cursor == '/') {
++            *cursor = 0;
++            mkdir(folder, 0755);
++            *cursor = '/';
++        }
++}
++static void rs_init(void) {
++    const char *home = getenv("HOME") ? getenv("HOME") : "/tmp";
++    const char *name = rt_game.data_name ? rt_game.data_name : "recomp";
++    snprintf(rs_root, sizeof rs_root, "%s/Library/Application Support/%s/steam_remote/%u", home, name, app_id);
++    rs_mkdirs(rs_root);
++    mkdir(rs_root, 0755);
++    rt_log("[steam] offline remote storage at %s\n", rs_root);
++}
++static int rs_path(const char *name, char *out, size_t out_size) {
++    if (!name || !*name || name[0] == '/' || strchr(name, '\\') || strstr(name, "//"))
++        return 0;
++    for (const char *p = name; *p;) {
++        const char *slash = strchr(p, '/');
++        size_t length = slash ? (size_t)(slash - p) : strlen(p);
++        if (length == 0 || (length == 1 && p[0] == '.') || (length == 2 && p[0] == '.' && p[1] == '.'))
++            return 0;
++        if (!slash)
++            break;
++        p = slash + 1;
++        if (!*p)
++            return 0;
++    }
++    int length = snprintf(out, out_size, "%s/%s", rs_root, name);
++    return length > 0 && (size_t)length < out_size;
++}
++static void rs_log_op(const char *op, const char *name, long long result) {
++    if (__sync_fetch_and_add(&rs_op_logs, 1) < 60)
++        rt_log("[steam] offline remote %s \"%s\" -> %lld\n", op, name ? name : "", result);
++}
++static int rs_off_write(const char *name, const void *data, int32_t size) {
++    pthread_once(&rs_once, rs_init);
++    char path[PATH_MAX], temporary[PATH_MAX + 8];
++    if (size < 0 || !rs_path(name, path, sizeof path))
++        return 0;
++    pthread_mutex_lock(&rs_mutex);
++    rs_mkdirs(path);
++    snprintf(temporary, sizeof temporary, "%s.tmp", path);
++    int ok = 0;
++    FILE *file = fopen(temporary, "wb");
++    if (file) {
++        ok = size == 0 || fwrite(data, 1, (size_t)size, file) == (size_t)size;
++        if (fclose(file) != 0)
++            ok = 0;
++        if (ok)
++            ok = rename(temporary, path) == 0;
++        else
++            unlink(temporary);
++    }
++    pthread_mutex_unlock(&rs_mutex);
++    rs_log_op("FileWrite", name, ok);
++    return ok;
++}
++static int32_t rs_off_read(const char *name, void *data, int32_t size) {
++    pthread_once(&rs_once, rs_init);
++    char path[PATH_MAX];
++    if (size <= 0 || !rs_path(name, path, sizeof path))
++        return 0;
++    pthread_mutex_lock(&rs_mutex);
++    FILE *file = fopen(path, "rb");
++    int32_t read_bytes = 0;
++    if (file) {
++        read_bytes = (int32_t)fread(data, 1, (size_t)size, file);
++        fclose(file);
++    }
++    pthread_mutex_unlock(&rs_mutex);
++    return read_bytes;
++}
++static int rs_off_delete(const char *name) {
++    pthread_once(&rs_once, rs_init);
++    char path[PATH_MAX];
++    if (!rs_path(name, path, sizeof path))
++        return 0;
++    pthread_mutex_lock(&rs_mutex);
++    int ok = unlink(path) == 0;
++    pthread_mutex_unlock(&rs_mutex);
++    rs_log_op("FileDelete", name, ok);
++    return ok;
++}
++static int rs_off_exists(const char *name) {
++    pthread_once(&rs_once, rs_init);
++    char path[PATH_MAX];
++    return rs_path(name, path, sizeof path) && access(path, F_OK) == 0;
++}
++static int64_t rs_off_size(const char *name) {
++    pthread_once(&rs_once, rs_init);
++    char path[PATH_MAX];
++    struct stat st;
++    if (!rs_path(name, path, sizeof path) || stat(path, &st) != 0)
++        return 0;
++    return (int64_t)st.st_size;
++}
++static int64_t rs_off_timestamp(const char *name) {
++    pthread_once(&rs_once, rs_init);
++    char path[PATH_MAX];
++    struct stat st;
++    if (!rs_path(name, path, sizeof path) || stat(path, &st) != 0)
++        return 0;
++    return (int64_t)st.st_mtime;
++}
++static void rs_scan_walk(const char *dir, const char *relative) {
++    DIR *folder = opendir(dir);
++    if (!folder)
++        return;
++    struct dirent *entry;
++    while ((entry = readdir(folder))) {
++        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
++            continue;
++        char path[PATH_MAX], rel[PATH_MAX];
++        snprintf(path, sizeof path, "%s/%s", dir, entry->d_name);
++        snprintf(rel, sizeof rel, "%s%s%s", relative, *relative ? "/" : "", entry->d_name);
++        struct stat st;
++        if (stat(path, &st) != 0)
++            continue;
++        if (S_ISDIR(st.st_mode)) {
++            rs_scan_walk(path, rel);
++            continue;
++        }
++        char **names = realloc(rs_names, sizeof *names * (size_t)(rs_count + 1));
++        int32_t *sizes = realloc(rs_sizes, sizeof *sizes * (size_t)(rs_count + 1));
++        if (!names || !sizes)
++            break;
++        rs_names = names;
++        rs_sizes = sizes;
++        rs_names[rs_count] = strdup(rel);
++        rs_sizes[rs_count] = (int32_t)st.st_size;
++        rs_count++;
++    }
++    closedir(folder);
++}
++static void rs_scan_locked(void) {
++    pthread_once(&rs_once, rs_init);
++    for (int i = 0; i < rs_count; i++)
++        free(rs_names[i]);
++    free(rs_names);
++    free(rs_sizes);
++    rs_names = NULL;
++    rs_sizes = NULL;
++    rs_count = 0;
++    rs_scan_walk(rs_root, "");
++}
++static int rs_off_count(void) {
++    pthread_mutex_lock(&rs_mutex);
++    rs_scan_locked();
++    int count = rs_count;
++    pthread_mutex_unlock(&rs_mutex);
++    return count;
++}
++static const char *rs_off_name(int index, int32_t *size) {
++    pthread_once(&rs_once, rs_init);
++    const char *name = NULL;
++    pthread_mutex_lock(&rs_mutex);
++    if (!rs_names)
++        rs_scan_locked();
++    if (index >= 0 && index < rs_count) {
++        name = rs_names[index];
++        if (size)
++            *size = rs_sizes[index];
++    }
++    pthread_mutex_unlock(&rs_mutex);
++    return name;
++}
++static int rs_off_quota(int version, uint64_t total_ptr, uint64_t available_ptr) {
++    pthread_mutex_lock(&rs_mutex);
++    rs_scan_locked();
++    unsigned long long used = 0;
++    for (int i = 0; i < rs_count; i++)
++        used += (unsigned long long)rs_sizes[i];
++    pthread_mutex_unlock(&rs_mutex);
++    unsigned long long total = 1024ull << 20;
++    unsigned long long available = used < total ? total - used : 0;
++    if (version == 8) {
++        if (total_ptr)
++            wr32(total_ptr, (uint32_t)total);
++        if (available_ptr)
++            wr32(available_ptr, (uint32_t)available);
++    } else {
++        if (total_ptr)
++            wr64(total_ptr, total);
++        if (available_ptr)
++            wr64(available_ptr, available);
++    }
++    return 1;
++}
++
+ int rt_steam_storage_count(void) {
++    if (rt_game.steam_remote_storage && !S.online)
++        return rs_off_count();
+     return S.remote_storage && f_GetFileCount ? f_GetFileCount(S.remote_storage) : -1;
+ }
+ const char *rt_steam_storage_file(int i, int32_t *size) {
+@@ -1053,11 +1265,19 @@ int rt_steam_storage_delete(const char *name) {
+ 
+ static void rs_FileWrite(CPU *c, int iface, int slot) {
+     RS_NAME(RT_RS_WRITE, 0)
++    if (!S.online) {
++        RET(rs_off_write(name, PTR(A2), (int32_t)A3));
++        return;
++    }
+     NEED(FileWrite)
+     RET(f_FileWrite(S.remote_storage, name, PTR(A2), (int32_t)A3));
+ }
+ static void rs_FileRead(CPU *c, int iface, int slot) {
+     RS_NAME(RT_RS_READ, 0)
++    if (!S.online) {
++        RET((uint32_t)rs_off_read(name, PTR(A2), (int32_t)A3));
++        return;
++    }
+     NEED(FileRead)
+     RET((uint32_t)f_FileRead(S.remote_storage, name, PTR(A2), (int32_t)A3));
+ }
+@@ -1077,99 +1297,191 @@ static void rs_FileReadAsyncComplete(CPU *c, int iface, int slot) {
+ }
+ static void rs_FileForget(CPU *c, int iface, int slot) {
+     RS_NAME(RT_RS_DELETE, 0)
++    if (!S.online) {
++        RET(rs_off_delete(name));
++        return;
++    }
+     NEED(FileForget)
+     RET(f_FileForget(S.remote_storage, name));
+ }
+ static void rs_FileDelete(CPU *c, int iface, int slot) {
+     RS_NAME(RT_RS_DELETE, 0)
++    if (!S.online) {
++        RET(rs_off_delete(name));
++        return;
++    }
+     NEED(FileDelete)
+     RET(f_FileDelete(S.remote_storage, name));
+ }
+ static void rs_FileShare(CPU *c, int iface, int slot) {
+     RS_NAME(RT_RS_SHARE, 0)
++    if (!S.online) {
++        RET(0);
++        return;
++    }
+     NEED(FileShare)
+     RET(f_FileShare(S.remote_storage, name));
+ }
+ static void rs_SetSyncPlatforms(CPU *c, int iface, int slot) {
+     RS_NAME(RT_RS_SETTING, 0)
++    if (!S.online) {
++        RET(1);
++        return;
++    }
+     NEED(SetSyncPlatforms)
+     RET(f_SetSyncPlatforms(S.remote_storage, name, (int)A2));
+ }
+ static void rs_StreamOpen(CPU *c, int iface, int slot) {
+     RS_NAME(RT_RS_STREAM, ~0ull)
++    if (!S.online) {
++        RET(0);
++        return;
++    }
+     NEED(FileWriteStreamOpen)
+     RET(f_FileWriteStreamOpen(S.remote_storage, name));
+ }
+ static void rs_StreamChunk(CPU *c, int iface, int slot) {
+     RS_ASK(RT_RS_STREAM, 0)
++    if (!S.online) {
++        RET(0);
++        return;
++    }
+     NEED(FileWriteStreamWriteChunk)
+     RET(f_FileWriteStreamWriteChunk(S.remote_storage, A1, PTR(A2), (int32_t)A3));
+ }
+ static void rs_StreamClose(CPU *c, int iface, int slot) {
+     RS_ASK(RT_RS_STREAM, 0)
++    if (!S.online) {
++        RET(0);
++        return;
++    }
+     NEED(FileWriteStreamClose)
+     RET(f_FileWriteStreamClose(S.remote_storage, A1));
+ }
+ static void rs_StreamCancel(CPU *c, int iface, int slot) {
+     RS_ASK(RT_RS_STREAM, 0)
++    if (!S.online) {
++        RET(0);
++        return;
++    }
+     NEED(FileWriteStreamCancel)
+     RET(f_FileWriteStreamCancel(S.remote_storage, A1));
+ }
+ static void rs_FileExists(CPU *c, int iface, int slot) {
+     RS_NAME(RT_RS_READ, 0)
++    if (!S.online) {
++        RET(rs_off_exists(name));
++        return;
++    }
+     NEED(FileExists)
+     RET(f_FileExists(S.remote_storage, name));
+ }
+ static void rs_FilePersisted(CPU *c, int iface, int slot) {
++    if (!S.online) {
++        RET(rs_off_exists(STR(A1)));
++        return;
++    }
+     NEED(FilePersisted)
+     RET(f_FilePersisted(S.remote_storage, STR(A1)));
+ }
+ static void rs_GetFileSize(CPU *c, int iface, int slot) {
+     RS_NAME(RT_RS_READ, 0)
++    if (!S.online) {
++        RET((uint32_t)rs_off_size(name));
++        return;
++    }
+     NEED(GetFileSize)
+     RET((uint32_t)f_GetFileSize(S.remote_storage, name));
+ }
+ static void rs_GetFileTimestamp(CPU *c, int iface, int slot) {
+     RS_NAME(RT_RS_READ, 0)
++    if (!S.online) {
++        RET((uint64_t)rs_off_timestamp(name));
++        return;
++    }
+     NEED(GetFileTimestamp)
+     RET((uint64_t)f_GetFileTimestamp(S.remote_storage, name));
+ }
+ static void rs_GetSyncPlatforms(CPU *c, int iface, int slot) {
++    if (!S.online) {
++        RET(1);
++        return;
++    }
+     NEED(GetSyncPlatforms)
+     RET((uint32_t)f_GetSyncPlatforms(S.remote_storage, STR(A1)));
+ }
+ static void rs_GetFileCount(CPU *c, int iface, int slot) {
+     RS_ASK(RT_RS_LIST, 0)
++    if (!S.online) {
++        RET(rs_off_count());
++        return;
++    }
+     NEED(GetFileCount)
+     RET((uint32_t)f_GetFileCount(S.remote_storage));
+ }
+ static void rs_GetFileNameAndSize(CPU *c, int iface, int slot) {
++    if (!S.online) {
++        const char *name = rs_off_name((int)A1, PTR(A2));
++        RET(name ? (uint64_t)(uintptr_t)name : 0);
++        return;
++    }
+     NEED(GetFileNameAndSize)
+     // the name lives in the Steam client's memory, which the guest can read (identity-mapped host pointers)
+     RET((uint64_t)(uintptr_t)f_GetFileNameAndSize(S.remote_storage, (int)A1, PTR(A2)));
+ }
+ static void rs_GetQuota(CPU *c, int iface, int slot) {
++    if (!S.online) {
++        RET(rs_off_quota(rt_game.steam_remote_storage_version, A1, A2));
++        return;
++    }
+     NEED(GetQuota)
+     RET(f_GetQuota(S.remote_storage, PTR(A1), PTR(A2)));
+ }
+ static void rs_CloudForAccount(CPU *c, int iface, int slot) {
++    if (!S.online) {
++        RET(1);
++        return;
++    }
+     NEED(IsCloudEnabledForAccount)
+     RET(f_IsCloudEnabledForAccount(S.remote_storage));
+ }
+ static void rs_CloudForApp(CPU *c, int iface, int slot) {
++    if (!S.online) {
++        RET(1);
++        return;
++    }
+     NEED(IsCloudEnabledForApp)
+     RET(f_IsCloudEnabledForApp(S.remote_storage));
+ }
+ static void rs_SetCloudForApp(CPU *c, int iface, int slot) {
+     char name_buf[8];
+-    if (!rt_steam_storage_name(RT_RS_SETTING, "", name_buf, sizeof name_buf))
++    if (!rt_steam_storage_name(RT_RS_SETTING, "", name_buf, sizeof name_buf)) {
++        RET(0);
+         return;
++    }
++    if (!S.online) {
++        RET(0);
++        return;
++    }
+     NEED(SetCloudEnabledForApp)
+     f_SetCloudEnabledForApp(S.remote_storage, (bool)(A1 & 0xff));
+ }
+ static void remote_storage_slots(void) {
+     if (!rt_game.steam_remote_storage)
+         return;
++    if (rt_game.steam_remote_storage_version == 8) {
++        // STEAMREMOTESTORAGE_INTERFACE_VERSION008: the legacy accessor of Steamworks SDK 1.20 and earlier
++        static const slotfn methods[] = {
++            rs_FileWrite,      rs_FileRead,          rs_FileForget,      rs_FileDelete,       rs_FileShare,
++            rs_SetSyncPlatforms, rs_StreamOpen,      rs_StreamChunk,     rs_StreamClose,      rs_StreamCancel,
++            rs_FileExists,     rs_FilePersisted,     rs_GetFileSize,     rs_GetFileTimestamp, rs_GetSyncPlatforms,
++            rs_GetFileCount,   rs_GetFileNameAndSize, rs_GetQuota,       rs_CloudForAccount,  rs_CloudForApp,
++            rs_SetCloudForApp
++        };
++        for (size_t k = 0; k < sizeof methods / sizeof *methods; k++)
++            slot_handlers[IF_REMOTESTORAGE][k] = methods[k];
++        return;
++    }
+     static const slotfn methods[] = {
+         rs_FileWrite,   rs_FileRead,         rs_FileWriteAsync,   rs_FileReadAsync,    rs_FileReadAsyncComplete,
+         rs_FileForget,  rs_FileDelete,       rs_FileShare,        rs_SetSyncPlatforms, rs_StreamOpen,
+@@ -1623,6 +1935,9 @@ void I_steam_api64_dll_SteamAPI_Shutdown(CPU *c) {
+         S.online = 0;
+     }
+ }
++void I_steam_api64_dll_SteamAPI_IsSteamRunning(CPU *c) {
++    RET(S.online || !rt_game.steam_offline_logged_off);
++}
+ 
+ // ---------------- callbacks and call results ----------------
+ // CCallbackBase (guest): vtable +0, m_nCallbackFlags +8, m_iCallback +12. Both Run overloads of the SDK's
+diff --git a/win64/runtime/system.c b/win64/runtime/system.c
+index aea4d80..7f30c89 100644
+--- a/win64/runtime/system.c
++++ b/win64/runtime/system.c
+@@ -476,6 +476,7 @@ void I_shlwapi_dll_PathFileExistsA(CPU *c) {
+ #define WOM_DONE 0x3BD
+ #define MMSYSERR_NOERROR 0
+ #define MMSYSERR_ERROR 1
++#define MMSYSERR_BADDEVICEID 2
+ #define MMSYSERR_INVALHANDLE 5
+ #define MMSYSERR_NOMEM 7
+ #define MMSYSERR_INVALPARAM 11
+@@ -512,6 +513,8 @@ typedef struct WaveOut {
+     pthread_mutex_t mutex;
+     uint64_t queued[256];
+     int queued_count;   // headers in the queue, for waveOutReset
++    uint64_t start_ns;
++    uint64_t played_ns;
+ } WaveOut;
+ static void wo_notify(WaveOut *device, uint32_t msg, uint64_t hdr) {
+     switch (device->callback_type) {
+@@ -593,6 +596,23 @@ static const uint32_t SAMPLE_BITS[] = { [HOST_SAMPLES_U8] = 8, [HOST_SAMPLES_S16
+ void I_winmm_dll_waveOutGetNumDevs(CPU *c) {
+     RET(1);
+ }
++
++void I_winmm_dll_waveInGetNumDevs(CPU *c) {
++    RET(0);
++}
++
++static void wo_update_clock(WaveOut *device, int playing) {
++    uint64_t now = host_uptime_ns();
++    if (playing) {
++        if (!device->paused && !device->started) {
++            device->start_ns = now;
++            device->started = 1;
++        }
++    } else if (device->started) {
++        device->played_ns += now - device->start_ns;
++        device->started = 0;
++    }
++}
+ // waveOutOpen(*hwo, device, WAVEFORMATEX*, callback, instance, flags)
+ void I_winmm_dll_waveOutOpen(CPU *c) {
+     uint64_t out = A0;
+@@ -675,10 +695,73 @@ void I_winmm_dll_waveOutWrite(CPU *c) {
+     host_audio_queue_enqueue(device->queue, buffer, length);
+     if (!device->started && !device->paused) {
+         host_audio_queue_start(device->queue);
+-        device->started = 1;
++        wo_update_clock(device, 1);
+     }
+     RET(0);
+ }
++void I_winmm_dll_waveOutGetDevCapsA(CPU *c) {
++    uint64_t caps = A1;
++    uint32_t id = (uint32_t)A0;
++    if (id != 0 && id != 0xFFFFFFFFu) {
++        RET(MMSYSERR_BADDEVICEID);
++        return;
++    }
++    if (!caps || (uint32_t)A2 < 52) {
++        RET(MMSYSERR_INVALPARAM);
++        return;
++    }
++    memset(PTR(caps), 0, 52);
++    wr16(caps + 0, 1);
++    wr16(caps + 2, 1);
++    wr32(caps + 4, 0x0100);
++    static const char *name = "CoreAudio";
++    for (size_t i = 0; i < sizeof "CoreAudio"; i++)
++        wr8(caps + 8 + i, (uint8_t)name[i]);
++    wr32(caps + 40, 0xFFF);
++    wr16(caps + 44, 2);
++    RET(MMSYSERR_NOERROR);
++}
++void I_winmm_dll_waveOutGetDevCapsW(CPU *c) {
++    uint64_t caps = A1;
++    uint32_t id = (uint32_t)A0;
++    if (id != 0 && id != 0xFFFFFFFFu) {
++        RET(MMSYSERR_BADDEVICEID);
++        return;
++    }
++    if (!caps || (uint32_t)A2 < 84) {
++        RET(MMSYSERR_INVALPARAM);
++        return;
++    }
++    memset(PTR(caps), 0, 84);
++    wr16(caps + 0, 1);
++    wr16(caps + 2, 1);
++    wr32(caps + 4, 0x0100);
++    static const char *name = "CoreAudio";
++    for (size_t i = 0; i < sizeof "CoreAudio"; i++)
++        wr16(caps + 8 + 2 * i, (uint16_t)(uint8_t)name[i]);
++    wr32(caps + 72, 0xFFF);
++    wr16(caps + 76, 2);
++    RET(MMSYSERR_NOERROR);
++}
++// waveOutGetPosition(hwo, MMTIME*, cbmmt): elapsed play time in milliseconds.
++void I_winmm_dll_waveOutGetPosition(CPU *c) {
++    WaveOut *device = PTR(A0);
++    uint64_t time = A1;
++    if (!device) {
++        RET(MMSYSERR_INVALHANDLE);
++        return;
++    }
++    if (!time || (uint32_t)A2 < 8) {
++        RET(MMSYSERR_INVALPARAM);
++        return;
++    }
++    uint64_t played = device->played_ns;
++    if (device->started && !device->paused)
++        played += host_uptime_ns() - device->start_ns;
++    wr32(time, 1);   // TIME_MS
++    wr32(time + 4, (uint32_t)(played / 1000000ull));
++    RET(MMSYSERR_NOERROR);
++}
+ void I_winmm_dll_waveOutPause(CPU *c) {
+     WaveOut *device = PTR(A0);
+     if (!device) {
+@@ -686,6 +769,7 @@ void I_winmm_dll_waveOutPause(CPU *c) {
+         return;
+     }
+     host_audio_queue_pause(device->queue);
++    wo_update_clock(device, 0);
+     device->paused = 1;
+     RET(0);
+ }
+@@ -697,7 +781,7 @@ void I_winmm_dll_waveOutRestart(CPU *c) {
+     }
+     device->paused = 0;
+     host_audio_queue_start(device->queue);
+-    device->started = 1;
++    wo_update_clock(device, 1);
+     RET(0);
+ }
+ // waveOutReset: stop, and every queued buffer is done
+@@ -710,6 +794,8 @@ void I_winmm_dll_waveOutReset(CPU *c) {
+     host_audio_queue_stop(device->queue);
+     device->started = 0;
+     device->paused = 0;
++    device->played_ns = 0;
++    device->start_ns = 0;
+     for (;;) {
+         pthread_mutex_lock(&device->mutex);
+         uint64_t hdr = device->queued_count ? device->queued[0] : 0;
+@@ -746,6 +832,41 @@ void I_winmm_dll_waveOutClose(CPU *c) {
+     RET(0);
+ }
+ 
++// waveIn has no device here: FMOD Ex and Bink see zero inputs and fall back to recording disabled.
++void I_winmm_dll_waveInGetDevCapsA(CPU *c) {
++    RET(MMSYSERR_BADDEVICEID);
++}
++void I_winmm_dll_waveInGetDevCapsW(CPU *c) {
++    RET(MMSYSERR_BADDEVICEID);
++}
++void I_winmm_dll_waveInOpen(CPU *c) {
++    RET(MMSYSERR_BADDEVICEID);
++}
++void I_winmm_dll_waveInClose(CPU *c) {
++    RET(MMSYSERR_INVALHANDLE);
++}
++void I_winmm_dll_waveInPrepareHeader(CPU *c) {
++    RET(MMSYSERR_INVALHANDLE);
++}
++void I_winmm_dll_waveInUnprepareHeader(CPU *c) {
++    RET(MMSYSERR_INVALHANDLE);
++}
++void I_winmm_dll_waveInAddBuffer(CPU *c) {
++    RET(MMSYSERR_INVALHANDLE);
++}
++void I_winmm_dll_waveInStart(CPU *c) {
++    RET(MMSYSERR_INVALHANDLE);
++}
++void I_winmm_dll_waveInReset(CPU *c) {
++    RET(MMSYSERR_INVALHANDLE);
++}
++void I_winmm_dll_mciSendCommandA(CPU *c) {
++    static int logs;
++    if (logs++ < 2)
++        rt_log("[winmm] mciSendCommandA: no MCI devices\n");
++    RET(258);   // MCIERR_UNSUPPORTED_FUNCTION
++}
++
+ // ---------------- wide names, command line, jobs, affinity ----------------
+ // the W forms of the names above (sizes in characters)
+ static int put_name_w(uint64_t buffer, uint64_t size_address, const char *name, int count_nul) {
+diff --git a/win64/runtime/ucrt.c b/win64/runtime/ucrt.c
+index be39b1a..a78a780 100644
+--- a/win64/runtime/ucrt.c
++++ b/win64/runtime/ucrt.c
+@@ -31,6 +31,18 @@
+ #define API(set, name) void I_api_ms_win_crt_##set##_l1_1_0_dll_##name(CPU *c)
+ #define UCRT(name) void I_ucrtbase_dll_##name(CPU *c)
+ 
++// Large guest allocations are worth a line of their own when tracking an iOS memory kill.
++#if RT_TRACE
++static void trace_large_alloc(CPU *c, const char *op, size_t size) {
++    uint64_t caller = rd64(c->rsp);
++    if (size >= (64ull << 20))
++        rt_log("[mem] %s(%zu) from guest 0x%llx\n", op, size, (unsigned long long)caller);
++    rt_mem_alloc_note(op, size, caller);
++}
++#else
++#define trace_large_alloc(c, op, size) ((void)0)
++#endif
++
+ // Microsoft's errno values match the POSIX ones up to ERANGE (34); a few above it differ.
+ int ucrt_errno_from_host(int host_errno) {
+     switch (host_errno) {
+@@ -240,12 +252,15 @@ API(runtime, _wassert) {
+ 
+ // ---------------- heap ----------------
+ API(heap, malloc) {
++    trace_large_alloc(c, "malloc", A0);
+     void *block = malloc(A0 ? A0 : 1);
+     if (!block)
+         t_errno = ENOMEM;
+     RET(G(block));
+ }
+ API(heap, calloc) {
++    if (A0 && A1 && A0 <= SIZE_MAX / A1)
++        trace_large_alloc(c, "calloc", A0 * A1);
+     void *block = calloc(A0 ? A0 : 1, A1 ? A1 : 1);
+     if (!block)
+         t_errno = ENOMEM;
+@@ -257,6 +272,7 @@ API(heap, realloc) {
+         RET(0);
+         return;
+     }
++    trace_large_alloc(c, "realloc", A1);
+     void *block = realloc(PTR(A0), A1);
+     if (!block)
+         t_errno = ENOMEM;
+@@ -270,6 +286,7 @@ API(heap, _msize) {
+ }
+ // _aligned_malloc(size, alignment): alignment is a power of two; freed only with _aligned_free
+ API(heap, _aligned_malloc) {
++    trace_large_alloc(c, "_aligned_malloc", A0);
+     size_t alignment = A1 < 16 ? 16 : A1;
+     void *block = NULL;
+     if (posix_memalign(&block, alignment, A0 ? A0 : 1)) {
+@@ -284,6 +301,7 @@ API(heap, _aligned_free) {
+ API(heap, _aligned_realloc) {
+     size_t alignment = A2 < 16 ? 16 : A2;
+     size_t size = A1;
++    trace_large_alloc(c, "_aligned_realloc", size);
+     if (!A0) {
+         void *block = NULL;
+         if (posix_memalign(&block, alignment, size ? size : 1))
 diff --git a/win64/runtime/ucrt.h b/win64/runtime/ucrt.h
 index 455a6c6..e8d3519 100644
 --- a/win64/runtime/ucrt.h
@@ -864,18 +3492,26 @@ index 455a6c6..e8d3519 100644
  // Microsoft-format printf over a guest format string and a Win64 va_list (a guest pointer to 8-byte slots).
  // wide: the format and the output are UTF-16; options: the UCRT's _CRT_INTERNAL_PRINTF_* options word.
 diff --git a/win64/runtime/ucrt_stdio.c b/win64/runtime/ucrt_stdio.c
-index d88480d..efce5fb 100644
+index d88480d..e473a76 100644
 --- a/win64/runtime/ucrt_stdio.c
 +++ b/win64/runtime/ucrt_stdio.c
-@@ -555,6 +555,7 @@ typedef struct {
+@@ -555,10 +555,12 @@ typedef struct {
      FILE *host_file;
      int text;   // text mode: fgets drops the CR of a CR LF
      int std;   // 1 stdin, 2 stdout, 3 stderr; 0 for a file the game opened
 +    uint64_t reserved;   // keeps GFile at MSVC's FILE (_iobuf) stride of 48 bytes for __iob_func
++    const char *path;
  } GFile;
- static GFile g_std[3] = { { 0, GFILE_MAGIC, 0, NULL, 1, 1 },
-                           { 0, GFILE_MAGIC, 1, NULL, 1, 2 },
-@@ -578,6 +579,9 @@ static void std_write(GFile *gfile, const char *text, size_t length) {
+-static GFile g_std[3] = { { 0, GFILE_MAGIC, 0, NULL, 1, 1 },
+-                          { 0, GFILE_MAGIC, 1, NULL, 1, 2 },
+-                          { 0, GFILE_MAGIC, 2, NULL, 1, 3 } };
++static GFile g_std[3] = { { 0, GFILE_MAGIC, 0, NULL, 1, 1, 0, NULL },
++                          { 0, GFILE_MAGIC, 1, NULL, 1, 2, 0, NULL },
++                          { 0, GFILE_MAGIC, 2, NULL, 1, 3, 0, NULL } };
+ static GFile *gfile_of(uint64_t address) {
+     GFile *gfile = PTR(address);
+     if (!gfile || gfile->magic != GFILE_MAGIC) {
+@@ -578,6 +580,9 @@ static void std_write(GFile *gfile, const char *text, size_t length) {
  API(stdio, __acrt_iob_func) {
      RET(A0 < 3 ? G(&g_std[A0]) : 0);
  }
@@ -885,7 +3521,205 @@ index d88480d..efce5fb 100644
  // a Microsoft fopen mode ("rb", "wt", "a+, ccs=UTF-8", "rN"...) as a host one
  static void host_mode(const char *mode, char *out, int *text) {
      int length = 0;
-@@ -1683,3 +1687,125 @@ API(filesystem, _findclose) {
+@@ -603,6 +608,12 @@ static uint64_t open_file(const char *windows_path, const char *mode) {
+         return 0;
+     }
+     FILE *stream = fopen(host_path, fopen_mode);
++#if RT_TRACE
++    if (!stream)
++        rt_log("[files] fopen failed: %s (host %s, errno %d)\n", windows_path, host_path, errno);
++    else if (strstr(windows_path, "font") || strstr(windows_path, "Font") || strstr(windows_path, ".pak"))
++        rt_log("[files] fopen %s ok\n", windows_path);
++#endif
+     free(host_path);
+     if (!stream) {
+         ucrt_set_errno(ucrt_errno_from_host(errno));
+@@ -613,6 +624,7 @@ static uint64_t open_file(const char *windows_path, const char *mode) {
+     gfile->host_file = stream;
+     gfile->fd = fileno(stream);
+     gfile->text = text;
++    gfile->path = strdup(windows_path);
+     return G(gfile);
+ }
+ API(stdio, fopen) {
+@@ -754,7 +766,15 @@ API(stdio, fread) {   // fread(buffer, size, count, file)
+         RET(0);
+         return;
+     }
+-    RET(fread(PTR(A0), A1, A2, gfile->host_file));
++    uint64_t result = fread(PTR(A0), A1, A2, gfile->host_file);
++#if RT_TRACE
++    if (gfile->path && (strstr(gfile->path, ".pak") || strstr(gfile->path, "font") || strstr(gfile->path, "Font")) &&
++        __sync_fetch_and_add(&gfile->reserved, 1) < 20)
++        rt_log("[files] fread %s size=%llu count=%llu -> %llu head=%02x%02x%02x%02x\n", gfile->path,
++               (unsigned long long)A1, (unsigned long long)A2, (unsigned long long)result, result ? rd8(A0) : 0,
++               result > 1 ? rd8(A0 + 1) : 0, result > 2 ? rd8(A0 + 2) : 0, result > 3 ? rd8(A0 + 3) : 0);
++#endif
++    RET(result);
+ }
+ API(stdio, fwrite) {
+     GFile *gfile = gfile_of(A3);
+@@ -1292,6 +1312,34 @@ static int64_t do_scanf(int wide, uint64_t options, const void *input, size_t in
+     }
+     return scan.assigned;
+ }
++static int64_t do_scanf_consumed(int wide, uint64_t options, const void *input, size_t input_length,
++                                 const void *format_text, uint64_t arguments, size_t *consumed) {
++    Scan scan = { { wide, input, input, 0, input_length }, options, arguments, 0, 0 };
++    Format format = { wide, format_text, 0 };
++    while (format_peek(&format, 0)) {
++        int unit = (int)format_peek(&format, 0);
++        if (is_ws(unit)) { skip_whitespace(&scan.in); format.at++; continue; }
++        if (unit != '%' || format_peek(&format, 1) == '%') {
++            if (unit == '%') format.at++;
++            if (in_peek(&scan.in) != unit) break;
++            scan.in.at++;
++            format.at++;
++            continue;
++        }
++        format.at++;
++        ScanConversion conversion;
++        parse_scan_conversion(&format, &conversion);
++        int kind = conversion.conversion;
++        if (!kind) break;
++        if (kind == 'n') { store_scan_position(&scan, &conversion); continue; }
++        if (kind != 'c' && kind != '[') skip_whitespace(&scan.in);
++        if (in_peek(&scan.in) < 0) { if (!scan.any) scan.assigned = -1; break; }
++        if (kind == 'S' || kind == 'C') conversion.wide_target = !wide;
++        if (!scan_field(&scan, &format, &conversion)) break;
++    }
++    if (consumed) *consumed = scan.in.at;
++    return scan.assigned;
++}
+ // __stdio_common_vsscanf(options, buffer, bufcount, format, locale, va)
+ API(stdio, __stdio_common_vsscanf) {
+     size_t length = A2 == TRUNCATE ? strlen(PTR(A1)) : strnlen(PTR(A1), A2);
+@@ -1543,6 +1591,33 @@ API(filesystem, _stat64) {
+     wr64(data + STAT64_CTIME, (uint64_t)st.st_ctimespec.tv_sec);
+     RET(0);
+ }
++API(filesystem, _wstat64) {
++    char *utf8 = w16_to_utf8(PTR(A0));
++    CPU call = *c;
++    call.rcx = G(utf8);
++    call.rdx = A1;
++    I_api_ms_win_crt_filesystem_l1_1_0_dll__stat64(&call);
++    free(utf8);
++    c->rax = call.rax;
++}
++void I_msvcr100_dll__fstat64i32(CPU *c) {
++    int fd = (int)A0;
++    struct stat st;
++    if (fstat(fd, &st)) {
++        ucrt_set_errno(ucrt_errno_from_host(errno));
++        RET((uint32_t)-1);
++        return;
++    }
++    uint64_t data = A1;
++    memset(PTR(data), 0, STAT32_STRUCT_SIZE);
++    wr16(data + STAT_MODE, ms_mode(&st));
++    wr16(data + STAT_NLINK, (uint16_t)st.st_nlink);
++    wr32(data + STAT32_SIZE, (uint32_t)(st.st_size > INT32_MAX ? INT32_MAX : st.st_size));
++    wr64(data + STAT32_ATIME, (uint64_t)st.st_atimespec.tv_sec);
++    wr64(data + STAT32_MTIME, (uint64_t)st.st_mtimespec.tv_sec);
++    wr64(data + STAT32_CTIME, (uint64_t)st.st_ctimespec.tv_sec);
++    RET(0);
++}
+ // _splitpath(path, drive, dir, fname, ext): each output optional
+ API(filesystem, _splitpath) {
+     const char *path = PTR(A0);
+@@ -1679,7 +1754,301 @@ API(filesystem, _findclose) {
+     free(find);
+     RET(0);
+ }
++static int find_fill64(Find *find, uint64_t data, int wide) {
++    struct dirent *entry;
++    while ((entry = readdir(find->directory))) {
++        if (fnmatch(find->pattern, entry->d_name, FNM_CASEFOLD) && !(strcmp(find->pattern, "*.*") == 0))
++            continue;
++        char full[2048];
++        snprintf(full, sizeof full, "%s/%s", find->host_dir, entry->d_name);
++        struct stat st;
++        if (stat(full, &st))
++            continue;
++        memset(PTR(data), 0, wide ? 40 + 260 * 2 : 40 + 260);
++        wr32(data + 0, S_ISDIR(st.st_mode) ? A_SUBDIR : A_ARCH);
++        wr64(data + 8, (uint64_t)st.st_birthtimespec.tv_sec);
++        wr64(data + 16, (uint64_t)st.st_atimespec.tv_sec);
++        wr64(data + 24, (uint64_t)st.st_mtimespec.tv_sec);
++        wr64(data + 32, (uint64_t)st.st_size);
++        if (wide) {
++            uint16_t *utf16 = utf8_to_w16(entry->d_name);
++            uint16_t *dst = PTR(data + 40);
++            size_t length = w16len(utf16);
++            if (length > 259)
++                length = 259;
++            memcpy(dst, utf16, length * 2);
++            dst[length] = 0;
++            free(utf16);
++        } else {
++            strlcpy(PTR(data + 40), entry->d_name, 260);
++        }
++        return 1;
++    }
++    return 0;
++}
++static uint64_t find_first_common(CPU *c, uint64_t spec_addr, uint64_t data_addr, int wide, int i64) {
++    char *utf8 = wide ? w16_to_utf8(PTR(spec_addr)) : NULL;
++    const char *spec = wide ? utf8 : PTR(spec_addr);
++    const char *slash = strrchr(spec, '\\');
++    const char *forward_slash = strrchr(spec, '/');
++    if (forward_slash > slash)
++        slash = forward_slash;
++    char *windows_dir = slash ? strndup(spec, (size_t)(slash - spec)) : strdup(".");
++    char *host_dir = rt_host_path(*windows_dir ? windows_dir : "\\");
++    free(windows_dir);
++    DIR *directory = host_dir ? opendir(host_dir) : NULL;
++    if (!directory) {
++        free(host_dir);
++        free(utf8);
++        ucrt_set_errno(2);
++        return (uint64_t)-1;
++    }
++    Find *find = calloc(1, sizeof *find);
++    find->directory = directory;
++    find->host_dir = host_dir;
++    find->pattern = strdup(slash ? slash + 1 : spec);
++    free(utf8);
++    int ok = i64 ? find_fill64(find, data_addr, wide) : find_fill(find, data_addr);
++    if (!ok) {
++        closedir(directory);
++        free(find->host_dir);
++        free(find->pattern);
++        free(find);
++        ucrt_set_errno(2);
++        return (uint64_t)-1;
++    }
++    return G(find);
++}
++void I_msvcr100_dll__findfirst64(CPU *c) {
++    RET(find_first_common(c, A0, A1, 0, 1));
++}
++void I_msvcr100_dll__wfindfirst64(CPU *c) {
++    RET(find_first_common(c, A0, A1, 1, 1));
++}
++static uint64_t find_next_common(uint64_t handle, uint64_t data, int wide) {
++    Find *find = PTR(handle);
++    if (!find || handle == (uint64_t)-1)
++        return (uint32_t)-1;
++    if (!find_fill64(find, data, wide)) {
++        ucrt_set_errno(2);
++        return (uint64_t)-1;
++    }
++    return 0;
++}
++void I_msvcr100_dll__findnext64(CPU *c) {
++    RET(find_next_common(A0, A1, 0));
++}
++void I_msvcr100_dll__wfindnext64(CPU *c) {
++    RET(find_next_common(A0, A1, 1));
++}
+ // The UCRT exports _fdopen from the math API set too (api-ms-win-crt-math), and some games import it from there
  API(math, _fdopen) {
      I_api_ms_win_crt_stdio_l1_1_0_dll__fdopen(c);
  }
@@ -1011,6 +3845,300 @@ index d88480d..efce5fb 100644
 +    size_t length = strnlen(input, A1);
 +    RET((uint64_t)(int64_t)do_scanf(0, 0, input, length, PTR(A2), G(args)));
 +}
++void I_msvcr100_dll_fscanf(CPU *c) {
++    uint64_t args[32];
++    msvcr_collect_va(c, 2, args);
++    GFile *gfile = gfile_of(A0);
++    if (!gfile || !gfile->host_file) { RET((uint64_t)(int64_t)-1); return; }
++    long pos = ftell(gfile->host_file);
++    if (pos < 0) { RET((uint64_t)(int64_t)-1); return; }
++    if (fseek(gfile->host_file, 0, SEEK_END)) { RET((uint64_t)(int64_t)-1); return; }
++    long end = ftell(gfile->host_file);
++    if (end < pos || fseek(gfile->host_file, pos, SEEK_SET)) { RET((uint64_t)(int64_t)-1); return; }
++    size_t size = (size_t)(end - pos);
++    char *buffer = malloc(size + 1);
++    if (!buffer) { RET((uint64_t)(int64_t)-1); return; }
++    size_t got = fread(buffer, 1, size, gfile->host_file);
++    buffer[got] = 0;
++    size_t consumed = 0;
++    int64_t result = do_scanf_consumed(0, 0, buffer, got, PTR(A1), G(args), &consumed);
++    fseek(gfile->host_file, pos + (long)consumed, SEEK_SET);
++    free(buffer);
++    RET((uint64_t)result);
++}
++void I_msvcr100_dll_tmpfile(CPU *c) {
++    FILE *stream = tmpfile();
++    if (!stream) { ucrt_set_errno(ucrt_errno_from_host(errno)); RET(0); return; }
++    GFile *gfile = calloc(1, sizeof *gfile);
++    gfile->magic = GFILE_MAGIC;
++    gfile->host_file = stream;
++    gfile->fd = fileno(stream);
++    gfile->text = 1;
++    RET(G(gfile));
++}
++void I_msvcr100_dll_tmpnam(CPU *c) {
++    static char name[L_tmpnam + 16];
++    static unsigned counter;
++    snprintf(name, sizeof name, "/tmp/ryse-tmp-%u-%u", (unsigned)getpid(), counter++);
++    if (A0) {
++        strcpy(PTR(A0), name);
++        RET(A0);
++    }
++    RET(G(name));
++}
++void I_msvcr100_dll_system(CPU *c) {
++    (void)c;
++    RET((uint32_t)-1);
++}
++void I_msvcr100_dll__snwprintf(CPU *c) {
++    uint64_t args[32];
++    msvcr_collect_va(c, 3, args);
++    size_t length;
++    void *text = ucrt_format(1, 0, PTR(A2), G(args), &length);
++    RET((uint64_t)put_sprintf(1, 0, A0, A1, text, length));
++    free(text);
++}
++void I_msvcr100_dll__vsnwprintf(CPU *c) {
++    size_t length;
++    void *text = ucrt_format(1, 0, PTR(A2), A3, &length);
++    RET((uint64_t)put_sprintf(1, 0, A0, A1, text, length));
++    free(text);
++}
++void I_msvcr100_dll__snwprintf_s(CPU *c) {
++    uint64_t args[32];
++    msvcr_collect_va(c, 4, args);
++    size_t length;
++    void *text = ucrt_format(1, 0, PTR(A3), G(args), &length);
++    RET((uint64_t)put_snprintf_s(1, A0, A1, A2, text, length));
++    free(text);
++}
++void I_msvcr100_dll__vsnwprintf_s(CPU *c) {
++    size_t length;
++    void *text = ucrt_format(1, 0, PTR(A3), AN(4), &length);
++    RET((uint64_t)put_snprintf_s(1, A0, A1, A2, text, length));
++    free(text);
++}
++void I_msvcr100_dll__vscwprintf(CPU *c) {
++    size_t length;
++    void *text = ucrt_format(1, 0, PTR(A0), A1, &length);
++    free(text);
++    RET((uint64_t)length);
++}
++void I_msvcr100_dll__vswprintf_c_l(CPU *c) {
++    size_t length;
++    void *text = ucrt_format(1, 0, PTR(A2), AN(4), &length);
++    RET((uint64_t)put_sprintf(1, 0, A0, A1, text, length));
++    free(text);
++}
+diff --git a/win64/runtime/user32.c b/win64/runtime/user32.c
+index b8317d9..bdae291 100644
+--- a/win64/runtime/user32.c
++++ b/win64/runtime/user32.c
+@@ -29,6 +29,8 @@
+ #define SM_CYBORDER 6
+ #define SM_CXICON 11
+ #define SM_CYICON 12
++#define SM_CXFULLSCREEN 16
++#define SM_CYFULLSCREEN 17
+ #define SM_CXCURSOR 13
+ #define SM_CYCURSOR 14
+ #define SM_MOUSEPRESENT 19
+@@ -66,10 +68,12 @@ void I_user32_dll_GetSystemMetrics(CPU *c) {
+     switch ((int)A0) {
+     case SM_CXSCREEN:
+     case SM_CXVIRTUALSCREEN:
++    case SM_CXFULLSCREEN:
+         RET(w);
+         break;
+     case SM_CYSCREEN:
+     case SM_CYVIRTUALSCREEN:
++    case SM_CYFULLSCREEN:
+         RET(h);
+         break;
+     case SM_XVIRTUALSCREEN:
+@@ -123,6 +127,29 @@ uint64_t rt_dc_window(uint64_t dc) {
+ void I_user32_dll_ReleaseDC(CPU *c) {
+     RET(1);
+ }
++extern int rt_window_client_size(uint64_t hwnd, int *cw, int *ch);
++void I_gdi32_dll_GetClipBox(CPU *c) {
++    int width = 0;
++    int height = 0;
++    uint64_t hwnd = rt_dc_window(A0);
++    if (hwnd) {
++        rt_window_client_size(hwnd, &width, &height);
++    } else {
++        uint32_t screen_width = 0;
++        uint32_t screen_height = 0;
++        screen_px(&screen_width, &screen_height);
++        width = (int)screen_width;
++        height = (int)screen_height;
++    }
++    if (A1) {
++        wr32(A1 + 0, 0);
++        wr32(A1 + 4, 0);
++        wr32(A1 + 8, (uint32_t)width);
++        wr32(A1 + 12, (uint32_t)height);
++    }
++    RET(2);   // SIMPLEREGION
++}
++
+ void I_gdi32_dll_GetDeviceCaps(CPU *c) {
+     uint32_t w;
+     uint32_t h;
+diff --git a/win64/runtime/win32_more.c b/win64/runtime/win32_more.c
+index e75957a..8d98222 100644
+--- a/win64/runtime/win32_more.c
++++ b/win64/runtime/win32_more.c
+@@ -1792,3 +1792,148 @@ void I_steam_api64_dll_SteamGameServer_RunCallbacks(CPU *c) {
+ void I_steam_api64_dll_SteamAPI_RestartAppIfNecessary(CPU *c) {
+     RET(0);
+ }
++
++// ---- shlwapi / version / advapi32 startup helpers ----
++static int wide_lower(int ch) {
++    if (ch >= 'A' && ch <= 'Z')
++        return ch + 32;
++    return ch;
++}
++void I_shlwapi_dll_PathRemoveFileSpecW(CPU *c) {
++    uint16_t *path = PTR(A0);
++    if (!path || !*path) {
++        RET(0);
++        return;
++    }
++    int length = 0;
++    while (path[length])
++        length++;
++    int cut = length;
++    while (cut > 0 && (path[cut - 1] == '\\' || path[cut - 1] == '/'))
++        cut--;
++    while (cut > 0 && path[cut - 1] != '\\' && path[cut - 1] != '/' && path[cut - 1] != ':')
++        cut--;
++    if (cut == 0) {
++        RET(0);
++        return;
++    }
++    if (path[cut - 1] == '\\' || path[cut - 1] == '/')
++        cut--;
++    if (path[cut - 1] == ':')
++        cut++;
++    path[cut] = 0;
++    RET(1);
++}
++void I_shlwapi_dll_PathIsRelativeA(CPU *c) {
++    const char *path = PTR(A0);
++    if (!path || !*path) { RET(1); return; }
++    int absolute = path[0] == '\\' || path[0] == '/' || (path[0] && path[1] == ':');
++    RET(absolute ? 0 : 1);
++}
++void I_shlwapi_dll_PathStripToRootA(CPU *c) {
++    char *path = PTR(A0);
++    if (!path) { RET(0); return; }
++    if (path[0] && path[1] == ':') {
++        path[2] = '\\';
++        path[3] = 0;
++    } else if (path[0] == '\\' || path[0] == '/') {
++        path[0] = '\\';
++        path[1] = 0;
++    } else {
++        path[0] = 0;
++    }
++    RET(1);
++}
++void I_shlwapi_dll_StrStrIW(CPU *c) {
++    const uint16_t *haystack = PTR(A0), *needle = PTR(A1);
++    if (!haystack || !needle) { RET(0); return; }
++    if (!*needle) { RET(A0); return; }
++    int needle_len = 0;
++    while (needle[needle_len])
++        needle_len++;
++    for (int i = 0; haystack[i]; i++) {
++        int j = 0;
++        while (j < needle_len && haystack[i + j] && wide_lower(haystack[i + j]) == wide_lower(needle[j]))
++            j++;
++        if (j == needle_len) {
++            RET(G(haystack + i));
++            return;
++        }
++    }
++    RET(0);
++}
++void I_kernel32_dll_GetPrivateProfileStringA(CPU *c) {
++    const char *fallback = A2 ? PTR(A2) : "";
++    char *out = PTR(A3);
++    uint32_t size = (uint32_t)AN(4);
++    size_t length = strlen(fallback);
++    if (out && size) {
++        size_t copy = length < size - 1 ? length : size - 1;
++        memcpy(out, fallback, copy);
++        out[copy] = 0;
++    }
++    RET((uint32_t)length);
++}
++void I_kernel32_dll_GetSystemWow64DirectoryA(CPU *c) {
++    (void)c;
++    RET(0);
++}
++void I_kernel32_dll_IsBadReadPtr(CPU *c) {
++    RET(A0 < 0x10000 ? 1 : 0);
++}
++void I_kernel32_dll_SetProcessAffinityMask(CPU *c) {
++    (void)c;
++    RET(1);
++}
++void I_version_dll_GetFileVersionInfoSizeA(CPU *c) {
++    (void)c;
++    RET(0);
++}
++void I_version_dll_GetFileVersionInfoA(CPU *c) {
++    (void)c;
++    RET(0);
++}
++void I_version_dll_VerQueryValueA(CPU *c) {
++    if (A2)
++        wr32(A2, 0);
++    RET(0);
++}
++void I_advapi32_dll_GetNamedSecurityInfoA(CPU *c) {
++    (void)c;
++    RET(5);
++}
++void I_user32_dll_GetKeyboardType(CPU *c) {
++    (void)c;
++    RET(4);   // enhanced 101/102-key keyboard
++}
++void I_advapi32_dll_ImpersonateSelf(CPU *c) {
++    (void)c;
++    RET(1);
++}
++void I_advapi32_dll_OpenThreadToken(CPU *c) {
++    if (A3)
++        wr64(A3, 0);
++    RET(0);
++}
++void I_advapi32_dll_MapGenericMask(CPU *c) {
++    if (A0)
++        wr32(A0, rd32(A0) & 0x1f01ffffu);
++    (void)c;
++}
++void I_advapi32_dll_AccessCheck(CPU *c) {
++    // (token/SD, token handle, desired access, generic mapping, privilege set, set length,
++    //  granted access, access status)
++    uint32_t desired = (uint32_t)A2;
++    uint64_t privilege_length = AN(5), granted = AN(6), status = AN(7);
++    if (privilege_length)
++        wr32(privilege_length, 0);
++    if (granted)
++        wr32(granted, desired);
++    if (status)
++        wr32(status, 1);
++    RET(1);
++}
++void I_advapi32_dll_RevertToSelf(CPU *c) {
++    (void)c;
++    RET(1);
++}
 diff --git a/win64/tools/translator/discovery.py b/win64/tools/translator/discovery.py
 index 1afb7ce..8e4b0db 100644
 --- a/win64/tools/translator/discovery.py
@@ -1040,7 +4168,7 @@ index 1afb7ce..8e4b0db 100644
          starts = {start for start in starts if start not in pe.chain_parent}
          starts = self.drop_mid_instruction_starts(sweep, starts)
 diff --git a/win64/win64.mk b/win64/win64.mk
-index 32d85f3..3ebdbe2 100644
+index 32d85f3..98b5aeb 100644
 --- a/win64/win64.mk
 +++ b/win64/win64.mk
 @@ -16,7 +16,15 @@
@@ -1060,7 +4188,17 @@ index 32d85f3..3ebdbe2 100644
  PYTHON    ?= python3
  ARCH      ?= -arch arm64
  MACOS_MIN ?= 26.0
-@@ -106,12 +114,12 @@ $(BUILD)/$(GEN_DIR)/%.o: $(GEN_DIR)/%.c $(W64)/runtime/cpu.h $(W64)/runtime/tabl
+@@ -46,7 +54,9 @@ include $(FW)/host/platform.mk
+ # -I$(FW): the host layer's headers, included as "host/time.h"...
+ FW_INC     = -I$(W64)/runtime -I$(FW) -I$(FW)/third_party/vulkan/include
+ WARN       = -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-label
++RT_TRACE  ?= 0
+ CFLAGS    ?= -O1 -g $(TARGET_FLAGS) $(WARN) $(FW_INC)
++CFLAGS    += -DRT_TRACE=$(RT_TRACE)
+ # translated code: -O2 so clang's loop vectorizer turns per-lane XMM loops back into NEON.
+ # Conditional jumps come out as `if ((sf==of))` (the condition table keeps each condition parenthesized for use
+ # inside other expressions); clang flags every one with -Wparentheses-equality, about 20,000 lines per build.
+@@ -106,12 +116,12 @@ $(BUILD)/$(GEN_DIR)/%.o: $(GEN_DIR)/%.c $(W64)/runtime/cpu.h $(W64)/runtime/tabl
  	@mkdir -p $(dir $@)
  	$(CC) $(GEN_CFLAGS) -c $< -o $@
  $(BUILD)/libgame.a: $(GEN_OBJ)
@@ -1075,7 +4213,7 @@ index 32d85f3..3ebdbe2 100644
            crypt32.c win32_more.c
  # OpenSSL (static, Homebrew's openssl@3) for crypt32.c's certificates and Schannel's DTLS; without it they report
  # "not supported"
-@@ -169,18 +177,26 @@ LDFLAGS ?= $(ARCH) -Wl,-export_dynamic -Wl,-segaddr,__GUEST,0x140000000 -Wl,-seg
+@@ -169,18 +179,26 @@ LDFLAGS ?= $(ARCH) -Wl,-export_dynamic -Wl,-segaddr,__GUEST,0x140000000 -Wl,-seg
             -framework OpenGL -framework IOSurface -framework Security -framework IOKit
  else
  # iOS loads an app at a random address, so segments can't hold the guest ranges: rt.c maps them when the app starts
@@ -1106,7 +4244,7 @@ index 32d85f3..3ebdbe2 100644
  boot: $(BUILD)/boot
  # the runtime alone (no translated game): a quick compile check
  runtime: $(RT_OBJ) $(GAME_OBJ) $(BUILD)/fw/boot.o
-@@ -195,6 +211,8 @@ IOS_PROFILE ?=
+@@ -195,6 +213,8 @@ IOS_PROFILE ?=
  IOS_ENTITLEMENTS ?=
  # the app's icon: an image, or (unset) the icon of the game's own executable, as the Mac app has it
  IOS_ICON ?=
@@ -1115,7 +4253,7 @@ index 32d85f3..3ebdbe2 100644
  # IOS_TOUCH_CONTROLS=1: on-screen controller buttons and sticks while no controller is connected (off by default)
  IOS_TOUCH_CONTROLS ?=
  # KosmicKrisp for iOS, when `make kosmickrisp PLATFORM=ios` has staged it: the driver in the app's Frameworks, its
-@@ -208,7 +226,7 @@ app: $(BUILD)/boot
+@@ -208,7 +228,7 @@ app: $(BUILD)/boot
  	    --display-name "$(APP_DISPLAY)" --bundle-id $(BUNDLE_ID) --platform $(PLATFORM) --min-ios $(IOS_MIN) \
  	    $(if $(IOS_SIGN),--sign "$(IOS_SIGN)") $(if $(IOS_PROFILE),--profile "$(IOS_PROFILE)") \
  	    $(if $(IOS_ENTITLEMENTS),--entitlements "$(IOS_ENTITLEMENTS)") \
@@ -1124,7 +4262,7 @@ index 32d85f3..3ebdbe2 100644
  	    $(if $(IOS_TOUCH_CONTROLS),--touch-controls) $(IOS_APP_FLAGS)
  else
  app: $(BUILD)/boot
-@@ -223,10 +241,12 @@ $(W64)/runtime/vk_thunks.h: $(W64)/tools/gen_vk.py $(FW)/third_party/vulkan/incl
+@@ -223,10 +243,12 @@ $(W64)/runtime/vk_thunks.h: $(W64)/tools/gen_vk.py $(FW)/third_party/vulkan/incl
  $(BUILD)/fw/vulkan.o: $(W64)/runtime/vk_thunks.h
  
  # ---- OpenGL thunks (generated from the macOS SDK's OpenGL/gl3.h) ----
@@ -1137,7 +4275,7 @@ index 32d85f3..3ebdbe2 100644
  
  # ---- instruction fuzzer: every instruction form the exe uses, translated vs. original x86 (under Rosetta) ----
  fuzz:
-@@ -240,8 +260,10 @@ include $(FW)/kosmickrisp/kosmickrisp.mk
+@@ -240,8 +262,10 @@ include $(FW)/kosmickrisp/kosmickrisp.mk
  # $(BUILD)/dxmt, which make_app.py puts in the app.
  include $(FW)/dxmt/dxmt.mk
  DXMT_HEADERS = $(DXMT_DIR)/include/native
@@ -1148,7 +4286,7 @@ index 32d85f3..3ebdbe2 100644
  $(BUILD)/fw/optional/d3d11_thunks.h: $(W64)/tools/gen_d3d11.py $(DXMT_STAGE)/VERSION
  	@mkdir -p $(dir $@)
  	$(PYTHON) $(W64)/tools/gen_d3d11.py $(DXMT_HEADERS)/directx $@
-@@ -270,7 +292,7 @@ $$(BUILD)/$(3)/%.o: $(3)/%.c $$(W64)/runtime/cpu.h $$(W64)/runtime/tables.h
+@@ -270,7 +294,7 @@ $$(BUILD)/$(3)/%.o: $(3)/%.c $$(W64)/runtime/cpu.h $$(W64)/runtime/tables.h
  	@mkdir -p $$(dir $$@)
  	$$(CC) $$(GEN_CFLAGS) $(5) -c $$< -o $$@
  $$(BUILD)/lib$(1).a: $$($(1)_OBJ)
@@ -1157,3 +4295,33 @@ index 32d85f3..3ebdbe2 100644
  .PHONY: gen-$(1)
  endef
  
+@@ -279,11 +303,15 @@ endef
+ # default GAME_EXE, is a link to that), into gen_<name>/. `make gen` translates them with the game. A project that
+ # translates a copy of the executable (an unwrapped one, say) sets MODULE_EXE to the link to the original.
+ MODULE_EXE ?= $(GAME_EXE)
++# Where module DLL links and translated module code are written; "." keeps the upstream default.
++MODULE_LINK_DIR ?= .
++MODULE_GEN_DIR ?= .
+ define MODULE_FROM_GAME
+-orig_$(1).dll:
++$(MODULE_LINK_DIR)/orig_$(1).dll:
++	@mkdir -p $$(dir $$@)
+ 	ln -sf "$$$$(dirname "$$$$(readlink $$(MODULE_EXE) || echo $$(MODULE_EXE))")/$$($(1)_FILE)" $$@
+-gen-$(1): orig_$(1).dll
++gen-$(1): $(MODULE_LINK_DIR)/orig_$(1).dll
+ endef
+ $(foreach module,$(MODULES),$(eval $(call MODULE_FROM_GAME,$(module))))
+-$(foreach module,$(MODULES),$(eval $(call MODULE_RULES,$(module),orig_$(module).dll,gen_$(module),$($(module)_OPTS),$($(module)_CFLAGS))))
++$(foreach module,$(MODULES),$(eval $(call MODULE_RULES,$(module),$(MODULE_LINK_DIR)/orig_$(module).dll,$(MODULE_GEN_DIR)/gen_$(module),$($(module)_OPTS),$($(module)_CFLAGS))))
+ gen: $(addprefix gen-,$(MODULES))
+diff --git a/win64/runtime/msvcr100_auto.c b/win64/runtime/msvcr100_auto.c
+new file mode 100644
+index 0000000..9ccabd1
+--- /dev/null
++++ b/win64/runtime/msvcr100_auto.c
+@@ -0,0 +1,5 @@
++// Generated by tools/gen_msvcr100_auto.py from build/gen/game/tables.c; do not edit by hand.
++// Every msvcr100.dll import that has an implementation under another CRT DLL name is aliased here.
++
++extern void I_api_ms_win_crt_filesystem_l1_1_0_dll__wstat64(CPU *c);
++void I_msvcr100_dll__wstat64(CPU *c) { I_api_ms_win_crt_filesystem_l1_1_0_dll__wstat64(c); }

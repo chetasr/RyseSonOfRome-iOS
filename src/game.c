@@ -2,6 +2,21 @@
 
 // Ryse: Son of Rome (Steam app 302510). The game folder root contains Bin64/Ryse.exe;
 // the runtime resolves DLLs beside that executable through rt_exe_win_dir.
+// Command-line cvars run after every console variable exists; user.cfg is read before the renderer's are registered.
+static const char *const extra_args[] = {
+    "+sys_spec", "1",
+    "+r_Fullscreen", "0",
+    "+r_FullscreenWindow", "0",
+    "+r_FullscreenNativeRes", "1",
+    "+r_Width", "1280",
+    "+r_Height", "720",
+    "+r_TexturesStreamPoolSize", "192",
+    "+r_TexturesStreamingSkipMips", "2",
+    "+e_ShadowsMaxTexRes", "512",
+    "+r_ShadowsCacheResolutions", "3162,2107,1405,936,312",
+    NULL,
+};
+
 const RtGame rt_game = {
     .name = "Ryse: Son of Rome",
     .exe = "Bin64/Ryse.exe",
@@ -12,7 +27,7 @@ const RtGame rt_game = {
     .steam_folder = "Ryse Son of Rome",
     .steam_app_id = 302510,
     .relaunch_prefix = "Ryse",
-    .extra_args = NULL,
+    .extra_args = extra_args,
     .cloud_save_dir = NULL,
     .cloud_prefix = NULL,
     .auto_cloud_folder = NULL,
@@ -27,10 +42,11 @@ const RtGame rt_game = {
     .windows_env = 1,
     .win32_cursors = 0,
     .check_game_files = 1,
-    .steam_offline_logged_off = 1,
+    .steam_offline_logged_off = 0,
     .raw_mouse_hid = 0,
     .virtual_cursor = 0,
-    .steam_remote_storage = 0,
+    .steam_remote_storage = 1,
+    .steam_remote_storage_version = 8,
     .offline_no_http = 1,
     .guest_cwd = 1,
     .exe_sha256 = "a1a08590d662320c7a5fc6bec6e1047b35f9397913c247f368e5db19619c719f",
@@ -41,7 +57,7 @@ const RtGame rt_game = {
     .steam_require_ownership = 0,
     .vk_keep_attachment_contents = 0,
     .restyle_on_resize = 0,
-    .exit_thread_signals_handle = 0,
+    .exit_thread_signals_handle = 1,
     .decommit_within_host_pages = 0,
     .mastering_voice_starts_engine = 0,
     .recomp_launcher = 0,

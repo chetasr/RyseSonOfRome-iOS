@@ -1,32 +1,17 @@
 # Local caches and secrets
 /.apple/
 /.cache/
-/assets/
-/build/
-build-*/
-/game/
+/.venv/
+/.superpowers/
+*.log
 *.ipa
 *.app
 .DS_Store
 selfIdentity.plist
-.usbmuxd.sock
-
-# Downloaded dependencies and large local toolchains
-/third_party/
-/dxmt/
-/framework/
-/.superpowers/
-
-# Game-derived content and generated code: player-supplied, never committed
-orig*
-orig.exe
-/gen/
-/gen_*/
-*.log
 __pycache__/
 *.pyc
 
-.venv/
-
-/game
-orig_*.dll
+# Downloaded dependencies, local game data, and all build output
+/third_party/
+/local/
+/build/

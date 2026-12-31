@@ -2,7 +2,7 @@
 # Verify the player's Steam install, unwrap SteamStub, and record the manifest.
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-default_game="$root/game"
+default_game="$root/local/game"
 if [ ! -f "$default_game/Bin64/Ryse.exe" ]; then
     default_game="$HOME/.steam/debian-installation/steamapps/common/Ryse Son of Rome"
 fi

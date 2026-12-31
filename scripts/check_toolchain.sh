@@ -17,7 +17,7 @@ trap "rm -rf $work" EXIT
 cd "$work"
 printf "cmake_minimum_required(VERSION 3.25)\nproject(t LANGUAGES C)\nadd_executable(t main.c)\n" > CMakeLists.txt
 printf "int main(void){return 0;}\n" > main.c
-cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=/workspace/cmake/ios.toolchain.cmake . >/dev/null
+cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=/workspace/config/ios.toolchain.cmake . >/dev/null
 cmake --build . >/dev/null
 bin=$(find . -type f -name t | head -1)
 file "$bin"

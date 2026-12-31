@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cross-build the LLVM 15 static libraries DXMT's airconv needs for arm64 iOS.
-# Uses the xtool Darwin SDK and cmake/ios.toolchain.cmake; no macOS required.
+# Uses the xtool Darwin SDK and config/ios.toolchain.cmake; no macOS required.
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 llvm_src=${LLVM_SRC:-$root/third_party/llvm-project}
@@ -25,7 +25,7 @@ fi
 
 if [ ! -f "$ios_build/build.ninja" ]; then
     cmake -G Ninja -S "$llvm_src/llvm" -B "$ios_build" \
-        -DCMAKE_TOOLCHAIN_FILE="$root/cmake/ios.toolchain.cmake" \
+        -DCMAKE_TOOLCHAIN_FILE="$root/config/ios.toolchain.cmake" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
         -DCMAKE_OSX_ARCHITECTURES=arm64 \

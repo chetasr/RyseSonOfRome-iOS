@@ -11,18 +11,19 @@ jobs:
 
       - name: Fetch pinned DXMT shader sources
         run: |
-          git init dxmt
-          git -C dxmt remote add origin https://github.com/3Shain/dxmt.git
-          git -C dxmt fetch --depth 1 origin 0060b56d03e841f345dd6c261342b43a8cf8ad4a
-          git -C dxmt checkout -q FETCH_HEAD
-          git -C dxmt sparse-checkout init --cone
-          git -C dxmt sparse-checkout set src/airconv/shaders src/dxmt
+          mkdir -p third_party
+          git init third_party/dxmt
+          git -C third_party/dxmt remote add origin https://github.com/3Shain/dxmt.git
+          git -C third_party/dxmt fetch --depth 1 origin 0060b56d03e841f345dd6c261342b43a8cf8ad4a
+          git -C third_party/dxmt checkout -q FETCH_HEAD
+          git -C third_party/dxmt sparse-checkout init --cone
+          git -C third_party/dxmt sparse-checkout set src/airconv/shaders src/dxmt
 
       - name: Generate headers with Apple Metal
-        run: ./scripts/gen_dxmt_metal_headers.sh dxmt dxmt/generated-ios
+        run: ./scripts/gen_dxmt_metal_headers.sh third_party/dxmt build/dxmt-generated-ios
 
       - uses: actions/upload-artifact@v4
         with:
           name: dxmt-ios-metal-headers
-          path: dxmt/generated-ios
+          path: build/dxmt-generated-ios
           if-no-files-found: error

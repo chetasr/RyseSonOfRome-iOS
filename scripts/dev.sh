@@ -40,7 +40,7 @@ if ! docker container inspect "$container" >/dev/null 2>&1; then
         mounts+=(--mount "type=bind,source=$downloads_dir,target=/downloads,readonly")
     fi
     if [ -d "$game_dir/Bin64" ]; then
-        mounts+=(--mount "type=bind,source=$game_dir,target=/workspace/game,readonly")
+        mounts+=(--mount "type=bind,source=$game_dir,target=/workspace/local/game,readonly")
     fi
     if [ -d /dev/bus/usb ]; then
         mounts+=(--mount "type=bind,source=/dev/bus/usb,target=/dev/bus/usb")
@@ -60,7 +60,8 @@ elif [ "$(docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null || ech
 fi
 
 usb_env=()
-bridge_socket="$root/.usbmuxd.sock"
+mkdir -p "$root/build"
+bridge_socket="$root/build/.usbmuxd.sock"
 if [ -S /run/usbmuxd ] && command -v socat >/dev/null 2>&1; then
     if ! pgrep -f -- "UNIX-LISTEN:$bridge_socket" >/dev/null 2>&1; then
         rm -f "$bridge_socket"
@@ -72,7 +73,7 @@ if [ -S /run/usbmuxd ] && command -v socat >/dev/null 2>&1; then
         done
     fi
     if [ -S "$bridge_socket" ]; then
-        usb_env=(-e "USBMUXD_SOCKET_ADDRESS=UNIX:/workspace/.usbmuxd.sock")
+        usb_env=(-e "USBMUXD_SOCKET_ADDRESS=UNIX:/workspace/build/.usbmuxd.sock")
     fi
 fi
 
