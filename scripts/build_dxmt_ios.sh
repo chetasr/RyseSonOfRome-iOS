@@ -48,15 +48,25 @@ inc="-I$dxmt/include -I$dxmt/libs -I$dxmt/include/native/windows -I$dxmt/include
 cat > "$build/build.ninja" <<EOF
 ninja_required_version = 1.10
 rule c
-  command = clang $common $inc -std=c11 -c \$in -o \$out
+  command = clang $common $inc -std=c11 -MMD -MF \$out.d -c \$in -o \$out
+  depfile = \$out.d
+  deps = gcc
 rule cxx
-  command = clang++ $common $inc -std=c++20 -c \$in -o \$out
+  command = clang++ $common $inc -std=c++20 -MMD -MF \$out.d -c \$in -o \$out
+  depfile = \$out.d
+  deps = gcc
 rule objc
-  command = clang $common $inc -x objective-c -std=c11 -c \$in -o \$out
+  command = clang $common $inc -x objective-c -std=c11 -MMD -MF \$out.d -c \$in -o \$out
+  depfile = \$out.d
+  deps = gcc
 rule airconv
-  command = clang++ $common $inc -I$llvm/include -std=c++20 -fno-exceptions -fno-rtti -c \$in -o \$out
+  command = clang++ $common $inc -I$llvm/include -std=c++20 -fno-exceptions -fno-rtti -MMD -MF \$out.d -c \$in -o \$out
+  depfile = \$out.d
+  deps = gcc
 rule dxbc
-  command = clang++ $common $inc -std=c++20 -fexceptions -c \$in -o \$out
+  command = clang++ $common $inc -std=c++20 -fexceptions -MMD -MF \$out.d -c \$in -o \$out
+  depfile = \$out.d
+  deps = gcc
 rule archive
   command = rm -f \$out && llvm-ar rcs \$out \$in
 build version.h: phony

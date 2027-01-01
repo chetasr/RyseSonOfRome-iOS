@@ -21,6 +21,8 @@ Settings are passed with `--env-kv` and stored in `Documents/userdata/env.txt`:
 | `RT_FPS=1` | Log fps, average and worst frame every 5 seconds (buffered until the app backgrounds). |
 | `RT_LOGTIME=1` | Prefix runtime log lines with seconds since launch. |
 | `RT_MEMWATCH=1` | Log process footprint and remaining memory every 5 seconds. |
+| `DXMT_PROFILE=1` | Log 5-second CPU/GPU, pass, clear, blit and merge-rejection profile windows; buffered until background. |
+| `RT_EXTRA_ARGS=...` | Whitespace-separated extra game cvars appended after the built-in arguments; useful for temporary A/B tests. |
 | `RT_WATCHDOG=N` | Debug only: dump guest thread state every N seconds; causes hitches. |
 | `DXMT_BINARY_ARCHIVE=0` | Disable the persistent Metal pipeline archive. |
 | `DXMT_BINARY_ARCHIVE_PATH=...` | Use a different archive path. |

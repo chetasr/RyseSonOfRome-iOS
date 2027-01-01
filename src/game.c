@@ -4,16 +4,15 @@
 // the runtime resolves DLLs beside that executable through rt_exe_win_dir.
 // Command-line cvars run after every console variable exists; user.cfg is read before the renderer's are registered.
 static const char *const extra_args[] = {
-    "+sys_spec", "1",
+    "+sys_spec", "2",
+    "+sys_spec_Shadows", "1",
+    "+sys_spec_Texture", "1",
+    "+sys_spec_TextureResolution", "1",
     "+r_Fullscreen", "0",
     "+r_FullscreenWindow", "0",
     "+r_FullscreenNativeRes", "1",
     "+r_Width", "1280",
     "+r_Height", "720",
-    "+r_TexturesStreamPoolSize", "192",
-    "+r_TexturesStreamingSkipMips", "2",
-    "+e_ShadowsMaxTexRes", "512",
-    "+r_ShadowsCacheResolutions", "3162,2107,1405,936,312",
     NULL,
 };
 

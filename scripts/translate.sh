@@ -6,7 +6,7 @@ log=${LOG:-build/translation.log}
 
 if [ "${RYSE_IN_CONTAINER:-0}" = "1" ] || [ "$(pwd -P)" = "/workspace" ]; then
     cd "$root"
-    exec make gen
+    exec make gen PLATFORM=ios
 fi
 
 mkdir -p "$root/build"

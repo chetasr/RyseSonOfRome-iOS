@@ -10,7 +10,13 @@ MODULE_EXE = local/game/Bin64/Ryse.exe
 MODULE_LINK_DIR = build/orig
 MODULE_GEN_DIR  = build/gen
 BUILD     ?= build/ios
-GEN_DIR   = build/gen/game
+# Fast iOS configuration (measured): live-register translation, -O3, relaxed FP/vector memory ordering.
+GEN_DIR   = build/gen_live
+RECOMP_LIVE_REGS = 1
+GEN_CFLAGS = -O3 -g -fno-strict-aliasing -DRT_RELAX_FP $(TARGET_FLAGS) $(GEN_WARN) -I$(W64)/runtime
+ifeq ($(PLATFORM),ios)
+GEN_CFLAGS += -mcpu=apple-a18
+endif
 D3D11_BACKEND = dxmt
 DXMT_DIR = third_party/dxmt
 DXMT_IOS_BUILD_SCRIPT = scripts/build_dxmt_ios.sh

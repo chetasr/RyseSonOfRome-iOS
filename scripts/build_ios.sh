@@ -7,7 +7,7 @@ cd "$root"
 ./scripts/prepare_game.sh
 
 if [ "${RYSE_SKIP_TRANSLATE:-0}" != "1" ]; then
-    if [ ! -f build/gen/game/tables.c ] || [ -n "$(find build/gen -name '*.c' -newer build/orig/Ryse.exe -print -quit 2>/dev/null)" ]; then
+    if [ ! -f build/gen_live/tables.c ] || [ -n "$(find build/gen_live -name '*.c' -newer build/orig/Ryse.exe -print -quit 2>/dev/null)" ]; then
         ./scripts/translate.sh
     fi
 fi

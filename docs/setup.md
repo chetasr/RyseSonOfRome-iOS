@@ -136,7 +136,8 @@ Build the DXMT archive once, then translate and package:
 ```
 
 `build_ios.sh` unwraps `Ryse.exe`, translates it and its modules on first run
-into ignored `build/gen/`, builds the app, patches the guest Mach-O for
+into ignored `build/gen_live/` (live-register translation, `-O3 -mcpu=apple-a18`,
+relaxed FP memory ordering), builds the app, patches the guest Mach-O for
 LiveContainer and writes `build/RyseSonOfRome.ipa`.
 
 The unsigned IPA is about 100 MB (runtime, recompiled code, DXMT archive and

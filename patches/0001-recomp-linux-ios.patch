@@ -53,10 +53,10 @@ index d6d66e5..2bcbc18 100644
  .PHONY: dxmt
 +endif
 diff --git a/host/ios/app.m b/host/ios/app.m
-index 460d5a7..ff80836 100644
+index 460d5a7..c495974 100644
 --- a/host/ios/app.m
 +++ b/host/ios/app.m
-@@ -3,12 +3,22 @@
+@@ -3,12 +3,46 @@
  // The app has one window, landscape only, whose root view holds the game's windows (window.m) on black.
  #import <AVFAudio/AVFAudio.h>
  #import <UIKit/UIKit.h>
@@ -76,10 +76,34 @@ index 460d5a7..ff80836 100644
 +__attribute__((weak)) void rt_fps_flush(void) {}
 +__attribute__((weak)) void dxmt_pipeline_archive_flush(void) {}
 +
++static const char *thermal_state_name(NSProcessInfoThermalState state) {
++    switch (state) {
++    case NSProcessInfoThermalStateNominal:
++        return "nominal";
++    case NSProcessInfoThermalStateFair:
++        return "fair";
++    case NSProcessInfoThermalStateSerious:
++        return "serious";
++    case NSProcessInfoThermalStateCritical:
++        return "critical";
++    }
++    return "unknown";
++}
++
++int rt_ios_thermal_state(void) {
++    return (int)NSProcessInfo.processInfo.thermalState;
++}
++
++static void log_thermal_state(const char *event) {
++    NSProcessInfo *info = NSProcessInfo.processInfo;
++    dprintf(2, "[ios] thermal %s state=%s uptime=%.1fs\n", event, thermal_state_name(info.thermalState),
++            info.systemUptime);
++}
++
  // The host stack of the game's main thread: what the main thread of a macOS process gets, which is where a game's
  // main() runs there.
  #define GAME_STACK_SIZE (8u << 20)
-@@ -109,11 +119,91 @@ static void read_screen(UIScreen *screen) {
+@@ -109,11 +143,98 @@ static void read_screen(UIScreen *screen) {
  @interface HostAppDelegate : UIResponder <UIApplicationDelegate>
  @end
  @implementation HostAppDelegate
@@ -140,6 +164,13 @@ index 460d5a7..ff80836 100644
 +#endif
 +    // The app's own log otherwise ends without a word when iOS terminates it; these tell which one happened.
 +    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
++    log_thermal_state("launch");
++    [center addObserverForName:NSProcessInfoThermalStateDidChangeNotification
++                        object:nil
++                         queue:nil
++                    usingBlock:^(NSNotification *note) {
++                      log_thermal_state("change");
++                    }];
 +    for (NSString *name in @[ UIApplicationDidReceiveMemoryWarningNotification,
 +                              UIApplicationWillResignActiveNotification,
 +                              UIApplicationDidEnterBackgroundNotification,
@@ -545,7 +576,7 @@ index dcbeac1..c2fb979 100644
  
  if __name__ == "__main__":
 diff --git a/win64/runtime/boot.c b/win64/runtime/boot.c
-index 492d3f5..bba3450 100644
+index 492d3f5..d8de756 100644
 --- a/win64/runtime/boot.c
 +++ b/win64/runtime/boot.c
 @@ -482,11 +482,42 @@ static int bundled_image(const char *argv0, char *out, size_t size) {
@@ -602,6 +633,45 @@ index 492d3f5..bba3450 100644
  
      char exe[PATH_MAX];
      const char *dir;
+@@ -568,16 +603,36 @@ int main(int argc, char **argv) {
+             game_argv[game_argc++] = argv[i];
+         }
+     }
++    int extra_count = 0;
+     if (rt_game.extra_args) {   // arguments the game always gets (game.c), after the user's
+-        int extra_count = 0;
+         while (rt_game.extra_args[extra_count])
+             extra_count++;
+-        char **with_extras = calloc((size_t)(game_argc + extra_count + 1), sizeof *with_extras);
++    }
++    // RT_EXTRA_ARGS: whitespace-separated extra cvars for temporary experiments.
++    const char *env_args = getenv("RT_EXTRA_ARGS");
++    char **env_tokens = NULL;
++    int env_count = 0;
++    if (env_args && *env_args) {
++        char *copy = strdup(env_args);
++        char *save = NULL;
++        for (char *tok = strtok_r(copy, " \t\r\n", &save); tok; tok = strtok_r(NULL, " \t\r\n", &save)) {
++            env_tokens = realloc(env_tokens, (size_t)(env_count + 1) * sizeof *env_tokens);
++            env_tokens[env_count++] = strdup(tok);
++        }
++        free(copy);
++    }
++    if (extra_count || env_count) {
++        char **with_extras = calloc((size_t)(game_argc + extra_count + env_count + 1), sizeof *with_extras);
+         memcpy(with_extras, game_argv, (size_t)game_argc * sizeof *with_extras);
+         for (int i = 0; i < extra_count; i++)
+             with_extras[game_argc++] = (char *)rt_game.extra_args[i];
++        for (int i = 0; i < env_count; i++)
++            with_extras[game_argc++] = env_tokens[i];
++        if (env_count)
++            rt_log("[boot] RT_EXTRA_ARGS: %s\n", env_args);
+         game_argv = with_extras;
+     }
++    free(env_tokens);
+     rt_log("[boot] game folder %s\n", dir);
+     rt_log("[boot] image %s\n", exe);
+     if (rt_game.start_check && !rt_game.start_check())
 diff --git a/win64/runtime/files.c b/win64/runtime/files.c
 index 07a0b72..45aa275 100644
 --- a/win64/runtime/files.c
@@ -2007,6 +2077,17 @@ index 0000000..864a90a
 +}
 +
 +#include "msvcr100_auto.c"
+diff --git a/win64/runtime/msvcr100_auto.c b/win64/runtime/msvcr100_auto.c
+new file mode 100644
+index 0000000..9ccabd1
+--- /dev/null
++++ b/win64/runtime/msvcr100_auto.c
+@@ -0,0 +1,5 @@
++// Generated by tools/gen_msvcr100_auto.py from build/gen/game/tables.c; do not edit by hand.
++// Every msvcr100.dll import that has an implementation under another CRT DLL name is aliased here.
++
++extern void I_api_ms_win_crt_filesystem_l1_1_0_dll__wstat64(CPU *c);
++void I_msvcr100_dll__wstat64(CPU *c) { I_api_ms_win_crt_filesystem_l1_1_0_dll__wstat64(c); }
 diff --git a/win64/runtime/optional/d3d11_dxmt.c b/win64/runtime/optional/d3d11_dxmt.c
 index e2f46de..09e44ec 100644
 --- a/win64/runtime/optional/d3d11_dxmt.c
@@ -4167,6 +4248,46 @@ index 1afb7ce..8e4b0db 100644
          self.scan_leaf_functions(code, sweep, covered, starts)
          starts = {start for start in starts if start not in pe.chain_parent}
          starts = self.drop_mid_instruction_starts(sweep, starts)
+diff --git a/win64/tools/translator/live_registers.py b/win64/tools/translator/live_registers.py
+index cb376a1..a69e556 100644
+--- a/win64/tools/translator/live_registers.py
++++ b/win64/tools/translator/live_registers.py
+@@ -249,14 +249,32 @@ def preserved_volatiles(function):
+         elif instructions[first].mnemonic == "mov":
+             break
+         first += 1
+-    preserved, addresses = 0, []
++    restores = []
+     k = returns[0] - 1
+     while k >= first and instructions[k].mnemonic in ("add", "mov"):
+         slot = stack_slot(function, instructions[k], 0)
+         if slot in saves:
+-            preserved |= slot[0]
+-            addresses.append(saves[slot])
++            restores.append((k, slot[0], saves[slot]))
+         k -= 1
++    if not restores:
++        return 0, ()
++    # After the first restore only other restores and an rsp adjustment may remain. A function that reloads a
++    # parameter home slot and then uses the register (a small setter compiled without a frame) has the same
++    # mov store/load shape but its argument is live, not saved and put back.
++    restore_at = {index for index, _, _ in restores}
++    for j in range(min(restore_at), returns[0]):
++        if j in restore_at:
++            continue
++        instruction = instructions[j]
++        if instruction.mnemonic == "add" and instruction.operands and instruction.operands[0].type == X.X86_OP_REG:
++            if function.reg_name(instruction.operands[0].reg) == "rsp":
++                continue
++        return 0, ()
++    preserved = 0
++    addresses = []
++    for _, register, address in restores:
++        preserved |= register
++        addresses.append(address)
+     return preserved & VOLATILE, addresses
+ 
+ 
 diff --git a/win64/win64.mk b/win64/win64.mk
 index 32d85f3..98b5aeb 100644
 --- a/win64/win64.mk
@@ -4314,14 +4435,3 @@ index 32d85f3..98b5aeb 100644
 -$(foreach module,$(MODULES),$(eval $(call MODULE_RULES,$(module),orig_$(module).dll,gen_$(module),$($(module)_OPTS),$($(module)_CFLAGS))))
 +$(foreach module,$(MODULES),$(eval $(call MODULE_RULES,$(module),$(MODULE_LINK_DIR)/orig_$(module).dll,$(MODULE_GEN_DIR)/gen_$(module),$($(module)_OPTS),$($(module)_CFLAGS))))
  gen: $(addprefix gen-,$(MODULES))
-diff --git a/win64/runtime/msvcr100_auto.c b/win64/runtime/msvcr100_auto.c
-new file mode 100644
-index 0000000..9ccabd1
---- /dev/null
-+++ b/win64/runtime/msvcr100_auto.c
-@@ -0,0 +1,5 @@
-+// Generated by tools/gen_msvcr100_auto.py from build/gen/game/tables.c; do not edit by hand.
-+// Every msvcr100.dll import that has an implementation under another CRT DLL name is aliased here.
-+
-+extern void I_api_ms_win_crt_filesystem_l1_1_0_dll__wstat64(CPU *c);
-+void I_msvcr100_dll__wstat64(CPU *c) { I_api_ms_win_crt_filesystem_l1_1_0_dll__wstat64(c); }

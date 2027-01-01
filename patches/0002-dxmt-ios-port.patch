@@ -1,3 +1,221 @@
+diff --git a/build-ios.sh b/build-ios.sh
+new file mode 100755
+index 0000000..fb268b6
+--- /dev/null
++++ b/build-ios.sh
+@@ -0,0 +1,212 @@
++#!/usr/bin/env bash
++# Build DXMT's native D3D11/DXGI frontend and Metal layer as an arm64 iOS
++# static archive from the Linux xtool SDK. Consumes third_party/llvm-ios-install
++# and resources/dxmt-generated-ios (the one-time macOS Metal header output).
++set -euo pipefail
++root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
++dxmt=${DXMT_SRC:-$root/third_party/dxmt}
++build=${DXMT_IOS_BUILD:-$root/build/ios/dxmt-ios-build}
++llvm=${LLVM_IOS_INSTALL:-$root/third_party/llvm-ios-install}
++headers=${DXMT_IOS_HEADERS:-$root/resources/dxmt-generated-ios}
++jobs=${JOBS:-$(nproc)}
++trace=${DXMT_TRACE:-0}
++
++[ -f "$dxmt/src/winemetal/unix/winemetal_unix.c" ] || { echo "missing DXMT source at $dxmt" >&2; exit 1; }
++[ -f "$llvm/include/llvm/IR/Module.h" ] || { echo "missing LLVM iOS install at $llvm (run scripts/build_llvm_ios.sh)" >&2; exit 1; }
++for h in air_msad.h air_samplepos.h air_tessellation.h dxmt_command.h; do
++    [ -f "$headers/$h" ] || { echo "missing $headers/$h (generate with scripts/gen_dxmt_metal_headers.sh)" >&2; exit 1; }
++done
++
++sdk=${IOS_SDK:-$(ls -d "$HOME"/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS*.sdk | sort | tail -1)}
++target=arm64-apple-ios18.0
++mkdir -p "$build"
++build=$(cd "$build" && pwd -P)
++dxmt=$(cd "$dxmt" && pwd -P)
++llvm=$(cd "$llvm" && pwd -P)
++headers=$(cd "$headers" && pwd -P)
++
++version_value=$(git -c safe.directory="$dxmt" -C "$dxmt" rev-parse --short HEAD 2>/dev/null || echo unknown)
++version_file="$build/version.h"
++version_content="#pragma once
++#define DXMT_VERSION \"$version_value\""
++if [ ! -f "$version_file" ] || [ "$(cat "$version_file")" != "$version_content" ]; then
++    printf '%s\n' "$version_content" > "$version_file"
++    rm -f "$build/obj/dxmt/dxmt_info.o"
++fi
++
++common="-target $target -isysroot $sdk -O2 -g -DNDEBUG -fblocks -Wno-error -Wno-unused-parameter \
++-Wno-missing-field-initializers -Wno-cast-function-type -Wno-unused-private-field \
++-Wno-microsoft-exception-spec -Wno-extern-c-compat -Wno-unused-const-variable \
++-Wno-missing-braces -Wimplicit-fallthrough -DNOMINMAX -D_WIN32_WINNT=0xa00 \
++-DDXMT_PAGE_SIZE=4096 -DDXMT_IOS=1 -DDXMT_NATIVE=1 -DDXMT_TRACE=$trace \
++-fmacro-prefix-map=$dxmt/="
++inc="-I$dxmt/include -I$dxmt/libs -I$dxmt/include/native/windows -I$dxmt/include/native/directx \
++-I$dxmt/src -I$dxmt/src/nativemetal -I$dxmt/src/winemetal -I$dxmt/src/airconv \
++-I$dxmt/src/util -I$dxmt/src/dxmt -I$dxmt/src/dxgi -I$dxmt/src/d3d11 -I$dxmt/src/d3d10 \
++-I$dxmt/src/winemetal/unix -I$dxmt/libs/DXBCParser -I$llvm/include -I$headers -I$build"
++
++cat > "$build/build.ninja" <<EOF
++ninja_required_version = 1.10
++rule c
++  command = clang $common $inc -std=c11 -MMD -MF \$out.d -c \$in -o \$out
++  depfile = \$out.d
++  deps = gcc
++rule cxx
++  command = clang++ $common $inc -std=c++20 -MMD -MF \$out.d -c \$in -o \$out
++  depfile = \$out.d
++  deps = gcc
++rule objc
++  command = clang $common $inc -x objective-c -std=c11 -MMD -MF \$out.d -c \$in -o \$out
++  depfile = \$out.d
++  deps = gcc
++rule airconv
++  command = clang++ $common $inc -I$llvm/include -std=c++20 -fno-exceptions -fno-rtti -MMD -MF \$out.d -c \$in -o \$out
++  depfile = \$out.d
++  deps = gcc
++rule dxbc
++  command = clang++ $common $inc -std=c++20 -fexceptions -MMD -MF \$out.d -c \$in -o \$out
++  depfile = \$out.d
++  deps = gcc
++rule archive
++  command = rm -f \$out && llvm-ar rcs \$out \$in
++build version.h: phony
++EOF
++
++emit() { # rule source
++    local rule=$1 source=$2 rel=${2#*src/}
++    rel=${rel#*libs/}
++    rel=${rel#./}
++    local obj="obj/${rel//\//_}.o"
++    printf 'build %s: %s %s\n' "$obj" "$rule" "$source" >> "$build/build.ninja"
++    printf ' %s' "$obj"
++}
++
++objs=""
++emit_group() { # rule prefix files...
++    :
++}
++
++emit_list() { # rule prefix files...
++    local rule=$1 prefix=$2; shift 2
++    for f in "$@"; do
++        local rel=${f#*/}
++        rel=${rel//\//_}
++        local obj="obj/${prefix}/${rel%.c}.o"
++        obj=${obj%.cpp}
++        printf 'build %s: %s %s\n' "$obj" "$rule" "$f" >> "$build/build.ninja"
++        printf ' %s' "$obj"
++    done
++}
++
++util_c=("$dxmt/src/util/sha1/sha1.c")
++util_cpp=(
++    "$dxmt/src/util/util_env.cpp" "$dxmt/src/util/util_string.cpp" "$dxmt/src/util/util_bloom.cpp"
++    "$dxmt/src/util/util_md5.cpp" "$dxmt/src/util/thread.cpp"
++    "$dxmt/src/util/com/com_guid.cpp" "$dxmt/src/util/com/com_private_data.cpp"
++    "$dxmt/src/util/config/config.cpp" "$dxmt/src/util/log/log.cpp" "$dxmt/src/util/sha1/sha1_util.cpp"
++    "$dxmt/src/util/wsi_monitor_headless.cpp" "$dxmt/src/util/wsi_window_headless.cpp"
++    "$dxmt/src/util/wsi_platform_darwin.cpp"
++)
++dxbc_cpp=(
++    "$dxmt/libs/DXBCParser/DXBCUtils.cpp" "$dxmt/libs/DXBCParser/BlobContainer.cpp"
++    "$dxmt/libs/DXBCParser/ShaderBinary.cpp"
++)
++airconv_cpp=(
++    "$dxmt/src/airconv/airconv_context.cpp" "$dxmt/src/airconv/air_type.cpp"
++    "$dxmt/src/airconv/air_signature.cpp" "$dxmt/src/airconv/dxbc_binding_sm50.cpp"
++    "$dxmt/src/airconv/dxbc_binding_rootsig.cpp" "$dxmt/src/airconv/dxbc_converter.cpp"
++    "$dxmt/src/airconv/dxbc_converter_gs.cpp" "$dxmt/src/airconv/dxbc_converter_ts.cpp"
++    "$dxmt/src/airconv/dxbc_converter_basicblock.cpp" "$dxmt/src/airconv/dxbc_converter_cfg.cpp"
++    "$dxmt/src/airconv/dxbc_instructions.cpp" "$dxmt/src/airconv/dxbc_signature.cpp"
++    "$dxmt/src/airconv/dxil_converter.cpp" "$dxmt/src/airconv/dxil_metadata.cpp"
++    "$dxmt/src/airconv/dxil_metadata_reader.cpp" "$dxmt/src/airconv/metallib_writer.cpp"
++    "$dxmt/src/airconv/nt/air_builder.cpp" "$dxmt/src/airconv/nt/air_vertex_puller.cpp"
++    "$dxmt/src/airconv/nt/dxbc_converter_base.cpp" "$dxmt/src/airconv/nt/dxbc_io_helper.cpp"
++    "$dxmt/src/airconv/nt/dxil_converter_base.cpp" "$dxmt/src/airconv/transforms/lower_16bit_texread.cpp"
++    "$dxmt/src/airconv/transforms/simdgroup_implicit_membarrier.cpp"
++)
++winemetal_c=("$dxmt/src/winemetal/winemetal_thunks.c")
++winemetal_objc=("$dxmt/src/winemetal/unix/winemetal_unix.c" "$dxmt/src/winemetal/unix/cache.c")
++dxmt_cpp=(
++    "$dxmt/src/dxmt/dxmt_format.cpp" "$dxmt/src/dxmt/dxmt_names.cpp"
++    "$dxmt/src/dxmt/dxmt_command_queue.cpp" "$dxmt/src/dxmt/dxmt_command.cpp"
++    "$dxmt/src/dxmt/dxmt_capture.cpp" "$dxmt/src/dxmt/dxmt_info.cpp" "$dxmt/src/dxmt/dxmt_device.cpp"
++    "$dxmt/src/dxmt/dxmt_buffer.cpp" "$dxmt/src/dxmt/dxmt_texture.cpp" "$dxmt/src/dxmt/dxmt_context.cpp"
++    "$dxmt/src/dxmt/dxmt_dynamic.cpp" "$dxmt/src/dxmt/dxmt_staging.cpp" "$dxmt/src/dxmt/dxmt_hud_state.cpp"
++    "$dxmt/src/dxmt/dxmt_allocation.cpp" "$dxmt/src/dxmt/dxmt_presenter.cpp" "$dxmt/src/dxmt/dxmt_sampler.cpp"
++    "$dxmt/src/dxmt/dxmt_resource_initializer.cpp" "$dxmt/src/dxmt/dxmt_shader_cache.cpp"
++    "$dxmt/src/dxmt/dxmt_scaler.cpp" "$dxmt/src/dxmt/dxmt_subresource.cpp" "$dxmt/src/dxmt/dxmt_deptrack.cpp"
++    "$dxmt/src/dxmt/dxmt_counter.cpp" "$dxmt/src/dxmt/dxmt_fence.cpp" "$dxmt/src/dxmt/dxmt_keyed_mutex.cpp"
++)
++ dxgi_cpp=(
++     "$dxmt/src/dxgi/dxgi_adapter.cpp" "$dxmt/src/dxgi/dxgi_factory.cpp" "$dxmt/src/dxgi/dxgi_output.cpp"
++     "$dxmt/src/dxgi/dxgi_options.cpp" "$dxmt/src/dxgi/dxgi.cpp"
++ )
++ d3d10core_cpp=("$dxmt/src/d3d10/d3d10core.cpp")
++ d3d11_cpp=(
++    "$dxmt/src/d3d11/d3d11_class_linkage.cpp" "$dxmt/src/d3d11/d3d11_device.cpp"
++    "$dxmt/src/d3d11/d3d11_input_layout.cpp" "$dxmt/src/d3d11/d3d11_inspection.cpp"
++    "$dxmt/src/d3d11/d3d11_query.cpp" "$dxmt/src/d3d11/d3d11_shader.cpp"
++    "$dxmt/src/d3d11/d3d11_state_object.cpp" "$dxmt/src/d3d11/d3d11_swapchain.cpp"
++    "$dxmt/src/d3d11/d3d11_texture.cpp" "$dxmt/src/d3d11/d3d11_buffer.cpp" "$dxmt/src/d3d11/d3d11.cpp"
++    "$dxmt/src/d3d11/d3d11_resource_helper.cpp" "$dxmt/src/d3d11/d3d11_resource_view_helper.cpp"
++    "$dxmt/src/d3d11/d3d11_texture_device.cpp" "$dxmt/src/d3d11/d3d11_texture_linear.cpp"
++    "$dxmt/src/d3d11/d3d11_texture_dynamic.cpp" "$dxmt/src/d3d11/d3d11_resource_staging.cpp"
++    "$dxmt/src/d3d11/d3d11_pipeline.cpp" "$dxmt/src/d3d11/d3d11_pipeline_gs.cpp"
++    "$dxmt/src/d3d11/d3d11_pipeline_ts.cpp" "$dxmt/src/d3d11/d3d11_enumerable.cpp"
++    "$dxmt/src/d3d11/d3d11_pipeline_cache.cpp" "$dxmt/src/d3d11/d3d11_context_imm.cpp"
++    "$dxmt/src/d3d11/d3d11_context_def.cpp" "$dxmt/src/d3d11/d3d11_multithread.cpp"
++    "$dxmt/src/d3d11/d3d11_fence.cpp" "$dxmt/src/d3d11/d3d11_surface.cpp"
++    "$dxmt/src/d3d10/d3d10_buffer.cpp" "$dxmt/src/d3d10/d3d10_device.cpp"
++    "$dxmt/src/d3d10/d3d10_state_object.cpp" "$dxmt/src/d3d10/d3d10_texture.cpp"
++    "$dxmt/src/d3d10/d3d10_util.cpp" "$dxmt/src/d3d10/d3d10_view.cpp"
++)
++
++for f in "${util_c[@]}"; do
++    obj="obj/util/$(basename "${f%.c}").o"
++    printf 'build %s: c %s\n' "$obj" "$f" >> "$build/build.ninja"
++    objs+=" $obj"
++done
++add_cpp() { # rule prefix array...
++    local rule=$1 prefix=$2; shift 2
++    for f in "$@"; do
++        obj="obj/$prefix/$(basename "${f%.cpp}").o"
++        printf 'build %s: %s %s\n' "$obj" "$rule" "$f" >> "$build/build.ninja"
++        objs+=" $obj"
++    done
++}
++add_cpp cxx util "${util_cpp[@]}"
++add_cpp dxbc dxbc "${dxbc_cpp[@]}"
++add_cpp airconv airconv "${airconv_cpp[@]}"
++add_cpp cxx dxmt "${dxmt_cpp[@]}"
++ add_cpp cxx dxgi "${dxgi_cpp[@]}"
++ add_cpp cxx d3d11 "${d3d11_cpp[@]}"
++ add_cpp cxx d3d10 "${d3d10core_cpp[@]}"
++for f in "${winemetal_c[@]}"; do
++    obj="obj/winemetal/$(basename "${f%.c}").o"
++    printf 'build %s: c %s\n' "$obj" "$f" >> "$build/build.ninja"
++    objs+=" $obj"
++done
++for f in "${winemetal_objc[@]}"; do
++    obj="obj/winemetal/$(basename "${f%.c}").o"
++    printf 'build %s: objc %s\n' "$obj" "$f" >> "$build/build.ninja"
++    objs+=" $obj"
++done
++
++printf 'build libdxmt_ios.a: archive%s\n' "$objs" >> "$build/build.ninja"
++printf 'default libdxmt_ios.a\n' >> "$build/build.ninja"
++
++ninja -C "$build" -j "$jobs"
++
++{
++    echo "# LLVM 15 static archives for DXMT airconv, in upstream airconv/meson.build order"
++    for lib in LLVMPasses LLVMTarget LLVMObjCARCOpts LLVMCoroutines LLVMipo LLVMInstrumentation LLVMVectorize \
++        LLVMLinker LLVMIRReader LLVMAsmParser LLVMFrontendOpenMP LLVMScalarOpts LLVMInstCombine \
++        LLVMAggressiveInstCombine LLVMTransformUtils LLVMBitWriter LLVMAnalysis LLVMProfileData \
++        LLVMSymbolize LLVMDebugInfoPDB LLVMDebugInfoMSF LLVMDebugInfoDWARF LLVMObject LLVMTextAPI \
++        LLVMMCParser LLVMMC LLVMDebugInfoCodeView LLVMBitReader LLVMCore LLVMRemarks LLVMBitstreamReader \
++        LLVMBinaryFormat LLVMSupport LLVMDemangle; do
++        echo "$llvm/lib/lib$lib.a"
++    done
++} > "$build/link.txt"
++echo "DXMT iOS archive: $build/libdxmt_ios.a ($(stat -c%s "$build/libdxmt_ios.a") bytes)"
 diff --git a/src/d3d10/d3d10core.cpp b/src/d3d10/d3d10core.cpp
 index bd7c7cf..5a7f2af 100644
 --- a/src/d3d10/d3d10core.cpp
@@ -138,12 +356,14 @@ index d2ef5d4..3805141 100644
    }
  
 diff --git a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
-index 8ea32be..df982c3 100644
+index 8ea32be..66e7858 100644
 --- a/src/d3d11/d3d11_pipeline.cpp
 +++ b/src/d3d11/d3d11_pipeline.cpp
-@@ -4,7 +4,163 @@
+@@ -3,8 +3,166 @@
+ #include "d3d11_pipeline.hpp"
  #include "d3d11_device.hpp"
  #include "d3d11_shader.hpp"
++#include "dxmt_profile.hpp"
  #include "log/log.hpp"
 +#include "util_env.hpp"
  #include <atomic>
@@ -158,6 +378,7 @@ index 8ea32be..df982c3 100644
 +static std::atomic<PipelineArchive *> active_archive{nullptr};
 +
 +extern "C" void dxmt_pipeline_archive_flush(void) {
++  dxmt_profile_flush();
 +  if (auto *archive = active_archive.load(std::memory_order_acquire))
 +    archive->flush();
 +}
@@ -305,7 +526,7 @@ index 8ea32be..df982c3 100644
  
  namespace dxmt {
  
-@@ -12,11 +168,12 @@ class MTLCompiledGraphicsPipelineImpl
+@@ -12,11 +170,12 @@ class MTLCompiledGraphicsPipelineImpl
      : public MTLCompiledGraphicsPipeline {
  public:
    MTLCompiledGraphicsPipelineImpl(MTLD3D11Device *pDevice,
@@ -320,7 +541,7 @@ index 8ea32be..df982c3 100644
          RasterizationEnabled(pDesc->RasterizationEnabled),
          SampleCount(pDesc->SampleCount) {
      uint32_t unorm_output_reg_mask = 0;
-@@ -96,10 +253,16 @@ public:
+@@ -96,10 +255,16 @@ public:
      info.immutable_vertex_buffers = (1 << 16) | (1 << 29) | (1 << 30);
      info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
  
@@ -340,7 +561,7 @@ index 8ea32be..df982c3 100644
        return this;
      }
  
-@@ -122,6 +285,7 @@ private:
+@@ -122,6 +287,7 @@ private:
    WMTPixelFormat depth_stencil_format;
    WMTPrimitiveTopologyClass topology_class;
    MTLD3D11Device *device_;
@@ -348,7 +569,7 @@ index 8ea32be..df982c3 100644
    std::atomic_bool ready_;
    CompiledShader *VertexShader;
    CompiledShader *PixelShader;
-@@ -133,15 +297,17 @@ private:
+@@ -133,15 +299,17 @@ private:
  
  std::unique_ptr<MTLCompiledGraphicsPipeline>
  CreateGraphicsPipeline(MTLD3D11Device *pDevice,
@@ -370,7 +591,7 @@ index 8ea32be..df982c3 100644
      ComputeShader = shader->get_shader(ShaderVariantDefault{});
      uint32_t total_tgsize = shader->reflection().ThreadgroupSize[0] *
                              shader->reflection().ThreadgroupSize[1] *
-@@ -172,10 +338,16 @@ public:
+@@ -172,10 +340,16 @@ public:
      info.tgsize_is_multiple_of_sgwidth = tgsize_is_multiple_of_sgwidth;
      info.immutable_buffers = (1 << 29) | (1 << 30);
  
@@ -390,7 +611,7 @@ index 8ea32be..df982c3 100644
        return this;
      }
  
-@@ -193,6 +365,7 @@ public:
+@@ -193,6 +367,7 @@ public:
  
  private:
    MTLD3D11Device *device_;
@@ -398,7 +619,7 @@ index 8ea32be..df982c3 100644
    std::atomic_bool ready_;
    CompiledShader *ComputeShader;
    WMT::Reference<WMT::ComputePipelineState> state_;
-@@ -200,8 +373,9 @@ private:
+@@ -200,8 +375,9 @@ private:
  };
  
  std::unique_ptr<MTLCompiledComputePipeline>
@@ -513,10 +734,18 @@ index ec17d04..01f43eb 100644
        blend_states(pDevice),
        so_layouts(pDevice) {};
 diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
-index 53559c8..2b4f76e 100644
+index 53559c8..42e2511 100644
 --- a/src/d3d11/d3d11_swapchain.cpp
 +++ b/src/d3d11/d3d11_swapchain.cpp
-@@ -25,6 +25,8 @@
+@@ -8,6 +8,7 @@
+ #include "d3d11_context.hpp"
+ #include "dxmt_context.hpp"
+ #include "dxmt_hud_state.hpp"
++#include "dxmt_profile.hpp"
+ #include "dxmt_statistics.hpp"
+ #include "dxmt_presenter.hpp"
+ #include "log/log.hpp"
+@@ -25,6 +26,8 @@
  #include "dxmt_presenter.hpp"
  #include <atomic>
  #include <cfloat>
@@ -525,7 +754,7 @@ index 53559c8..2b4f76e 100644
  #include <format>
  
  /**
-@@ -70,7 +72,7 @@ WMTColorSpace ConvertColorSpace(DXGI_COLOR_SPACE_TYPE color_space, bool hdr) {
+@@ -70,7 +73,7 @@ WMTColorSpace ConvertColorSpace(DXGI_COLOR_SPACE_TYPE color_space, bool hdr) {
  /**
   FIXME: duplicated implementation in dxgi_output.cpp
  */
@@ -534,7 +763,7 @@ index 53559c8..2b4f76e 100644
  GetMonitorFormatBpp(DXGI_FORMAT Format) {
    switch (Format) {
    case DXGI_FORMAT_R8G8B8A8_UNORM:
-@@ -175,6 +177,8 @@ public:
+@@ -175,6 +178,8 @@ public:
        init_refresh_rate_ = (double)current_mode.refreshRate.numerator /
                             (double)current_mode.refreshRate.denominator;
      }
@@ -543,7 +772,7 @@ index 53559c8..2b4f76e 100644
  
      handle_alt_tab_ = Config::getInstance().getOption<bool>("dxgi.handleAltTab", false);
  
-@@ -491,6 +495,7 @@ public:
+@@ -491,6 +496,7 @@ public:
        if (ConvertSwapChainFormat(Format) != WMTPixelFormatInvalid)
          desc_.Format = Format;
      }
@@ -551,13 +780,27 @@ index 53559c8..2b4f76e 100644
  
      backbuffer_ = nullptr;
      if (desc_.Width == 0 || desc_.Height == 0) {
-@@ -757,6 +762,26 @@ public:
+@@ -754,10 +760,44 @@ public:
+     if (PresentFlags & DXGI_PRESENT_TEST)
+       return hr;
+ 
++    bool profiling = dxmt_profile_enabled();
++    auto profile_cpu_ns = []() -> uint64_t {
++      struct timespec ts;
++      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
++      return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++    };
++    uint64_t profile_entry_ns = profiling ? dxmt_profile_now_ns() : 0;
++    uint64_t profile_entry_cpu_ns = profiling ? profile_cpu_ns() : 0;
++    uint64_t profile_sleep_ns = 0;
++
      if (should_exit_fs)
        SetFullscreenState(FALSE, nullptr);
  
 +    if (preferred_max_frame_rate > 0) {
 +      // presentDrawableAfterMinimumDuration is not honored reliably for this layer on iOS, so pace
 +      // the frame loop explicitly; the layer still vsyncs the paced presents.
++      uint64_t sleep_start_ns = profiling ? dxmt_profile_now_ns() : 0;
 +      struct timespec now;
 +      clock_gettime(CLOCK_MONOTONIC, &now);
 +      int64_t now_ns = (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
@@ -573,12 +816,16 @@ index 53559c8..2b4f76e 100644
 +      next_present_ns_ = std::max(next_present_ns_, now_ns) + period_ns;
 +      if (next_present_ns_ < now_ns + period_ns)
 +        next_present_ns_ = now_ns + period_ns;
++      if (profiling)
++        profile_sleep_ns = dxmt_profile_now_ns() - sleep_start_ns;
 +    }
 +
      std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
++    uint64_t profile_commit_start_ns = profiling ? dxmt_profile_now_ns() : 0;
  
      device_context_->PrepareFlush();
-@@ -767,10 +792,9 @@ public:
+     if (hr == DXGI_STATUS_OCCLUDED) {
+@@ -767,10 +807,9 @@ public:
      }
  
      double vsync_duration =
@@ -592,7 +839,29 @@ index 53559c8..2b4f76e 100644
  
      auto &cmd_queue = device_->GetDXMTDevice().queue();
      auto chunk = cmd_queue.CurrentChunk();
-@@ -1081,6 +1105,7 @@ private:
+@@ -809,10 +848,21 @@ public:
+       });
+     }
+     device_context_->Commit();
++    uint64_t profile_commit_end_ns = profiling ? dxmt_profile_now_ns() : 0;
+ 
+     lock.unlock(); // since PresentBoundary() will and should only stall current thread
+ 
++    uint64_t profile_boundary_start_ns = profiling ? dxmt_profile_now_ns() : 0;
+     cmd_queue.PresentBoundary();
++    if (profiling) {
++      uint64_t profile_return_ns = dxmt_profile_now_ns();
++      uint64_t profile_return_cpu_ns = profile_cpu_ns();
++      dxmt_profile_present(profile_entry_ns, profile_return_ns, profile_sleep_ns,
++                           profile_commit_end_ns - profile_commit_start_ns,
++                           profile_return_ns - profile_boundary_start_ns, profile_entry_cpu_ns,
++                           profile_return_cpu_ns);
++      dxmt_profile_frame_stats(cmd_queue.CompletedFrameStatistics());
++    }
+ 
+     return hr;
+   };
+@@ -1081,6 +1131,7 @@ private:
    DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
    double init_refresh_rate_ = DBL_MAX;
    int preferred_max_frame_rate = 0;
@@ -679,6 +948,480 @@ index 9a4139d..c3a4372 100644
    if (placed_buffer) {
      wsi::aligned_free(placed_buffer);
      placed_buffer = nullptr;
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 89ffc37..ddbb5d6 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -19,15 +19,261 @@
+ 
+ #include "dxmt_command_queue.hpp"
+ #include "Metal.hpp"
++#include "dxmt_profile.hpp"
+ #include "dxmt_statistics.hpp"
+ #include "util_env.hpp"
+ #include "util_win32_compat.h"
+ #include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
+ 
+ #define ASYNC_ENCODING 1
+ 
+ namespace dxmt {
+ 
++// ---------------- DXMT_PROFILE=1: frame/CPU/GPU timing windows ----------------
++// Off by default. Collects raw counters only; formatting and stderr writes happen when the app backgrounds.
++namespace {
++
++constexpr uint64_t kProfileWindowNs = 5000000000ull;
++constexpr unsigned kMaxProfileWindows = 512;
++
++struct ProfileWindow {
++  uint64_t start_ns = 0;
++  uint64_t duration_ns = 0;
++  unsigned frames = 0;
++  unsigned intervals = 0;
++  double frame_max_ms = 0;
++  double gap_sum_ms = 0;
++  double cpu_gap_sum_ms = 0;
++  double cpu_present_sum_ms = 0;
++  double sleep_sum_ms = 0;
++  double commit_sum_ms = 0;
++  double boundary_sum_ms = 0;
++  double present_sum_ms = 0;
++  uint64_t gpu_ns_sum = 0;
++  uint64_t gpu_ns_max = 0;
++  uint64_t chunks = 0;
++  double encode_prepare_sum_ms = 0;
++  double encode_flush_sum_ms = 0;
++  double drawable_blocking_sum_ms = 0;
++  uint64_t render_pass_sum = 0;
++  uint64_t render_pass_opt_sum = 0;
++  uint64_t render_pass_merge_attempts_sum = 0;
++  std::array<uint64_t, kRenderPassMergeRejectCount> render_pass_merge_reject_sum{};
++  uint64_t render_pass_small_sum = 0;
++  uint64_t render_pass_medium_sum = 0;
++  uint64_t render_pass_large_sum = 0;
++  uint64_t render_pass_no_color_sum = 0;
++  uint64_t render_pass_one_color_sum = 0;
++  uint64_t render_pass_multi_color_sum = 0;
++  uint64_t render_pass_msaa_sum = 0;
++  uint64_t render_pass_tessellation_sum = 0;
++  uint64_t render_pass_geometry_sum = 0;
++  uint64_t clear_pass_sum = 0;
++  uint64_t clear_pass_opt_sum = 0;
++  uint64_t resolve_pass_opt_sum = 0;
++  uint64_t compute_pass_sum = 0;
++  uint64_t blit_pass_sum = 0;
++};
++
++std::mutex profile_mutex;
++ProfileWindow profile_windows[kMaxProfileWindows];
++unsigned profile_window_count;
++ProfileWindow profile_current;
++uint64_t profile_epoch_ns;
++uint64_t profile_last_entry_ns;
++uint64_t profile_last_return_ns;
++uint64_t profile_last_return_cpu_ns;
++
++void profile_roll_locked(uint64_t now_ns) {
++  if (!profile_current.start_ns) {
++    profile_current.start_ns = now_ns;
++    if (!profile_epoch_ns)
++      profile_epoch_ns = now_ns;
++    return;
++  }
++  if (now_ns - profile_current.start_ns < kProfileWindowNs)
++    return;
++  uint64_t old_start = profile_current.start_ns;
++  uint64_t window_end = old_start + kProfileWindowNs;
++  profile_current.duration_ns = kProfileWindowNs;
++  if (profile_window_count < kMaxProfileWindows)
++    profile_windows[profile_window_count++] = profile_current;
++  profile_current = {};
++  uint64_t next = window_end;
++  if (now_ns - next >= kProfileWindowNs)
++    next = now_ns;
++  profile_current.start_ns = next;
++}
++
++void profile_print_window(const ProfileWindow &w) {
++  if (!w.frames && !w.chunks)
++    return;
++  double elapsed_s = w.duration_ns / 1e9;
++  if (elapsed_s <= 0)
++    return;
++  double fps = w.frames / elapsed_s;
++  double avg_ms = w.frames ? 1000.0 / fps : 0;
++  double intervals = w.intervals ? (double)w.intervals : 1.0;
++  double frames = w.frames ? (double)w.frames : 1.0;
++  double gpu_busy = w.gpu_ns_sum * 100.0 / (w.duration_ns ? (double)w.duration_ns : 1.0);
++  double cpu_sum_ms = w.cpu_gap_sum_ms + w.cpu_present_sum_ms;
++  double cpu_pct = w.duration_ns ? cpu_sum_ms * 1e6 * 100.0 / (double)w.duration_ns : 0.0;
++  fprintf(stderr,
++          "[profile] t=%5.1f..%5.1fs n=%u fps=%.1f avg=%.2f max=%.2f | gap=%.2f cpu=%.2f cpu%%=%.0f "
++          "sleep=%.2f commit=%.2f boundary=%.2f present=%.2f | gpu=%.2f gpu_max=%.2f busy=%.0f%% "
++          "chunks=%.2f | passes=%.1f opt=%.1f clear=%.1f copt=%.1f ropt=%.1f comp=%.1f blit=%.1f "
++          "enc=%.2f+%.2f drawblk=%.2f\n",
++          (w.start_ns - profile_epoch_ns) / 1e9, (w.start_ns - profile_epoch_ns + w.duration_ns) / 1e9, w.frames,
++          fps, avg_ms, w.frame_max_ms, w.gap_sum_ms / intervals, cpu_sum_ms / frames, cpu_pct,
++          w.sleep_sum_ms / frames, w.commit_sum_ms / frames, w.boundary_sum_ms / frames, w.present_sum_ms / frames,
++          w.gpu_ns_sum / frames / 1e6, w.gpu_ns_max / 1e6, gpu_busy, w.chunks / frames,
++          w.render_pass_sum / frames, w.render_pass_opt_sum / frames, w.clear_pass_sum / frames,
++          w.clear_pass_opt_sum / frames, w.resolve_pass_opt_sum / frames, w.compute_pass_sum / frames,
++          w.blit_pass_sum / frames, w.encode_prepare_sum_ms / frames, w.encode_flush_sum_ms / frames,
++          w.drawable_blocking_sum_ms / frames);
++  if (w.render_pass_sum) {
++    fprintf(stderr,
++            "[profile-pass] t=%5.1f..%5.1fs size[s=%.1f m=%.1f l=%.1f] rt[0=%.1f 1=%.1f 2+=%.1f] "
++            "msaa=%.1f tess=%.1f geom=%.1f\n",
++            (w.start_ns - profile_epoch_ns) / 1e9, (w.start_ns - profile_epoch_ns + w.duration_ns) / 1e9,
++            w.render_pass_small_sum / frames, w.render_pass_medium_sum / frames, w.render_pass_large_sum / frames,
++            w.render_pass_no_color_sum / frames, w.render_pass_one_color_sum / frames,
++            w.render_pass_multi_color_sum / frames, w.render_pass_msaa_sum / frames,
++            w.render_pass_tessellation_sum / frames, w.render_pass_geometry_sum / frames);
++  }
++  if (w.render_pass_merge_attempts_sum) {
++    fprintf(stderr,
++            "[profile-rej] t=%5.1f..%5.1fs try=%.1f target=%.1f planar=%.1f readonly=%.1f array=%.1f "
++            "argbuf=%.1f depth=%.1f stencil=%.1f color=%.1f fence=%.1f other=%.1f\n",
++            (w.start_ns - profile_epoch_ns) / 1e9, (w.start_ns - profile_epoch_ns + w.duration_ns) / 1e9,
++            w.render_pass_merge_attempts_sum / frames,
++            w.render_pass_merge_reject_sum[static_cast<size_t>(RenderPassMergeReject::TargetCount)] / frames,
++            w.render_pass_merge_reject_sum[static_cast<size_t>(RenderPassMergeReject::DsvPlanar)] / frames,
++            w.render_pass_merge_reject_sum[static_cast<size_t>(RenderPassMergeReject::DsvReadonly)] / frames,
++            w.render_pass_merge_reject_sum[static_cast<size_t>(RenderPassMergeReject::ArrayLength)] / frames,
++            w.render_pass_merge_reject_sum[static_cast<size_t>(RenderPassMergeReject::ArgBuf)] / frames,
++            w.render_pass_merge_reject_sum[static_cast<size_t>(RenderPassMergeReject::Depth)] / frames,
++            w.render_pass_merge_reject_sum[static_cast<size_t>(RenderPassMergeReject::Stencil)] / frames,
++            w.render_pass_merge_reject_sum[static_cast<size_t>(RenderPassMergeReject::Color)] / frames,
++            w.render_pass_merge_reject_sum[static_cast<size_t>(RenderPassMergeReject::Fence)] / frames,
++            w.render_pass_merge_reject_sum[static_cast<size_t>(RenderPassMergeReject::Other)] / frames);
++  }
++}
++
++} // namespace
++
++bool dxmt_profile_enabled() {
++  static int enabled = -1;
++  if (enabled < 0) {
++    const char *setting = getenv("DXMT_PROFILE");
++    enabled = setting && *setting && strcmp(setting, "0") != 0;
++  }
++  return enabled != 0;
++}
++
++uint64_t dxmt_profile_now_ns() {
++  struct timespec now;
++  clock_gettime(CLOCK_MONOTONIC, &now);
++  return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
++}
++
++void dxmt_profile_present(uint64_t entry_ns, uint64_t return_ns, uint64_t sleep_ns, uint64_t commit_ns,
++                          uint64_t boundary_ns, uint64_t entry_cpu_ns, uint64_t return_cpu_ns) {
++  if (!dxmt_profile_enabled())
++    return;
++  std::lock_guard<std::mutex> lock(profile_mutex);
++  profile_roll_locked(entry_ns);
++  if (profile_last_entry_ns && entry_ns > profile_last_entry_ns) {
++    double interval_ms = (double)(entry_ns - profile_last_entry_ns) / 1e6;
++    profile_current.intervals++;
++    if (interval_ms > profile_current.frame_max_ms)
++      profile_current.frame_max_ms = interval_ms;
++  }
++  if (profile_last_return_ns && entry_ns > profile_last_return_ns)
++    profile_current.gap_sum_ms += (double)(entry_ns - profile_last_return_ns) / 1e6;
++  if (profile_last_return_cpu_ns && entry_cpu_ns > profile_last_return_cpu_ns)
++    profile_current.cpu_gap_sum_ms += (double)(entry_cpu_ns - profile_last_return_cpu_ns) / 1e6;
++  if (return_cpu_ns > entry_cpu_ns)
++    profile_current.cpu_present_sum_ms += (double)(return_cpu_ns - entry_cpu_ns) / 1e6;
++  profile_current.frames++;
++  profile_current.sleep_sum_ms += (double)sleep_ns / 1e6;
++  profile_current.commit_sum_ms += (double)commit_ns / 1e6;
++  profile_current.boundary_sum_ms += (double)boundary_ns / 1e6;
++  profile_current.present_sum_ms += (double)(return_ns - entry_ns) / 1e6;
++  profile_last_entry_ns = entry_ns;
++  profile_last_return_ns = return_ns;
++  profile_last_return_cpu_ns = return_cpu_ns;
++}
++
++void dxmt_profile_chunk(uint64_t gpu_start_ns, uint64_t gpu_end_ns) {
++  if (!dxmt_profile_enabled() || gpu_end_ns <= gpu_start_ns)
++    return;
++  uint64_t duration_ns = gpu_end_ns - gpu_start_ns;
++  uint64_t now_ns = dxmt_profile_now_ns();
++  std::lock_guard<std::mutex> lock(profile_mutex);
++  profile_roll_locked(now_ns);
++  profile_current.chunks++;
++  profile_current.gpu_ns_sum += duration_ns;
++  if (duration_ns > profile_current.gpu_ns_max)
++    profile_current.gpu_ns_max = duration_ns;
++}
++
++void dxmt_profile_frame_stats(const FrameStatistics &stats) {
++  if (!dxmt_profile_enabled())
++    return;
++  std::lock_guard<std::mutex> lock(profile_mutex);
++  if (!profile_current.start_ns)
++    profile_roll_locked(dxmt_profile_now_ns());
++  profile_current.render_pass_sum += stats.render_pass_count;
++  profile_current.render_pass_opt_sum += stats.render_pass_optimized;
++  profile_current.render_pass_merge_attempts_sum += stats.render_pass_merge_attempts;
++  for (unsigned i = 0; i < kRenderPassMergeRejectCount; i++)
++    profile_current.render_pass_merge_reject_sum[i] += stats.render_pass_merge_reject[i];
++  profile_current.render_pass_small_sum += stats.render_pass_small;
++  profile_current.render_pass_medium_sum += stats.render_pass_medium;
++  profile_current.render_pass_large_sum += stats.render_pass_large;
++  profile_current.render_pass_no_color_sum += stats.render_pass_no_color;
++  profile_current.render_pass_one_color_sum += stats.render_pass_one_color;
++  profile_current.render_pass_multi_color_sum += stats.render_pass_multi_color;
++  profile_current.render_pass_msaa_sum += stats.render_pass_msaa;
++  profile_current.render_pass_tessellation_sum += stats.render_pass_tessellation;
++  profile_current.render_pass_geometry_sum += stats.render_pass_geometry;
++  profile_current.clear_pass_sum += stats.clear_pass_count;
++  profile_current.clear_pass_opt_sum += stats.clear_pass_optimized;
++  profile_current.resolve_pass_opt_sum += stats.resolve_pass_optimized;
++  profile_current.compute_pass_sum += stats.compute_pass_count;
++  profile_current.blit_pass_sum += stats.blit_pass_count;
++  profile_current.encode_prepare_sum_ms +=
++      std::chrono::duration_cast<std::chrono::nanoseconds>(stats.encode_prepare_interval).count() / 1e6;
++  profile_current.encode_flush_sum_ms +=
++      std::chrono::duration_cast<std::chrono::nanoseconds>(stats.encode_flush_interval).count() / 1e6;
++  profile_current.drawable_blocking_sum_ms +=
++      std::chrono::duration_cast<std::chrono::nanoseconds>(stats.drawable_blocking_interval).count() / 1e6;
++}
++
++void dxmt_profile_flush() {
++  if (!dxmt_profile_enabled())
++    return;
++  std::lock_guard<std::mutex> lock(profile_mutex);
++  uint64_t now_ns = dxmt_profile_now_ns();
++  if (profile_current.start_ns) {
++    profile_current.duration_ns = now_ns > profile_current.start_ns ? now_ns - profile_current.start_ns : 0;
++    if (profile_window_count < kMaxProfileWindows)
++      profile_windows[profile_window_count++] = profile_current;
++  }
++  for (unsigned i = 0; i < profile_window_count; i++)
++    profile_print_window(profile_windows[i]);
++  if (profile_window_count)
++    fflush(stderr);
++  profile_window_count = 0;
++  profile_current = {};
++  profile_epoch_ns = profile_last_entry_ns = profile_last_return_ns = profile_last_return_cpu_ns = 0;
++}
++
+ void *
+ CommandChunk::allocate_cpu_heap(size_t size, size_t alignment) {
+   return queue->AllocateCommandData(size, alignment);
+@@ -197,6 +443,8 @@ CommandQueue::WaitForFinishThread() {
+     if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
+       chunk.attached_cmdbuf.waitUntilCompleted();
+     }
++    if (dxmt_profile_enabled())
++      dxmt_profile_chunk(chunk.attached_cmdbuf.gpuStartTime(), chunk.attached_cmdbuf.gpuEndTime());
+     if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
+       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
+     }
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index e109af7..acf9a28 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -257,6 +257,11 @@ public:
+     return statistics.at(frame_count);
+   }
+ 
++  const FrameStatistics&
++  CompletedFrameStatistics() const {
++    return statistics.at(frame_count - 1);
++  }
++
+   void
+   PresentBoundary() {
+     statistics.compute(frame_count);
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 7b29f1e..baa44ee 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -709,6 +709,28 @@ ArgumentEncodingContext::endPass() {
+       vro_state_.endEncoder();
+       auto render_encoder = static_cast<RenderEncoderData *>(encoder_current);
+ 
++      auto &frame_stats = currentFrameStatistics();
++      if (render_encoder->render_target_count == 0)
++        frame_stats.render_pass_no_color++;
++      else if (render_encoder->render_target_count == 1)
++        frame_stats.render_pass_one_color++;
++      else
++        frame_stats.render_pass_multi_color++;
++      if (render_encoder->default_raster_sample_count > 1)
++        frame_stats.render_pass_msaa++;
++      if (render_encoder->use_tessellation)
++        frame_stats.render_pass_tessellation++;
++      if (render_encoder->use_geometry)
++        frame_stats.render_pass_geometry++;
++      uint64_t pixels =
++          static_cast<uint64_t>(render_encoder->render_target_width) * render_encoder->render_target_height;
++      if (pixels <= 512ull * 512ull)
++        frame_stats.render_pass_small++;
++      else if (pixels <= 1280ull * 720ull)
++        frame_stats.render_pass_medium++;
++      else
++        frame_stats.render_pass_large++;
++
+       if (render_encoder->depth.attachment && !(render_encoder->dsv_readonly_flags & 1))
+         access<PipelineStage::Pixel>(
+             render_encoder->depth.attachment->allocation->descriptor, render_encoder->depth.attachment->key,
+@@ -1292,6 +1314,13 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+   if (latter->type == EncoderType::SampleTimestamp)
+     return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
+ 
++  if (former->type == EncoderType::Render && latter->type != EncoderType::Render &&
++      latter->type != EncoderType::Resolve) {
++    auto &stats = currentFrameStatistics();
++    stats.render_pass_merge_attempts++;
++    stats.render_pass_merge_reject[static_cast<size_t>(RenderPassMergeReject::Other)]++;
++  }
++
+   while (former->type != latter->type) {
+     if (former->type == EncoderType::Clear && latter->type == EncoderType::Render) {
+       auto render = reinterpret_cast<RenderEncoderData *>(latter);
+@@ -1370,6 +1399,10 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+         resolve->next = nullptr;
+         resolve->type = EncoderType::Null;
+         return DXMT_ENCODER_LIST_OP_SWAP; // carry on (RENDER -> RESOLVE -> RESOLVE -> ...)
++      } else {
++        auto &stats = currentFrameStatistics();
++        stats.render_pass_merge_attempts++;
++        stats.render_pass_merge_reject[static_cast<size_t>(RenderPassMergeReject::Other)]++;
+       }
+     }
+     return hasDataDependency(latter, former) ? DXMT_ENCODER_LIST_OP_SYNCHRONIZE : DXMT_ENCODER_LIST_OP_SWAP;
+@@ -1379,7 +1412,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+     auto r1 = reinterpret_cast<RenderEncoderData *>(latter);
+     auto r0 = reinterpret_cast<RenderEncoderData *>(former);
+ 
+-    if (isEncoderSignatureMatched(r0, r1) &&
++    RenderPassMergeReject reject_reason = RenderPassMergeReject::None;
++    if (isEncoderSignatureMatched(r0, r1, &reject_reason) &&
+         // can't merge if latter's vertex wait for former's fragment
+         !r1->fence_wait_vertex.intersectedWith(r0->fence_update)) {
+       for (unsigned i = 0; i < r0->render_target_count; i++) {
+@@ -1439,6 +1473,12 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+       r0->type = EncoderType::Null;
+ 
+       return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
++    } else {
++      auto &stats = currentFrameStatistics();
++      stats.render_pass_merge_attempts++;
++      if (reject_reason == RenderPassMergeReject::None)
++        reject_reason = RenderPassMergeReject::Fence;
++      stats.render_pass_merge_reject[static_cast<size_t>(reject_reason)]++;
+     }
+   }
+ 
+@@ -1470,62 +1510,69 @@ ArgumentEncodingContext::hasDataDependency(EncoderData *latter, EncoderData *for
+ }
+ 
+ bool
+-ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, RenderEncoderData *r1) {
++ArgumentEncodingContext::isEncoderSignatureMatched(
++    RenderEncoderData *r0, RenderEncoderData *r1, RenderPassMergeReject *reject_reason
++) {
++  auto reject = [&](RenderPassMergeReject reason) {
++    if (reject_reason)
++      *reject_reason = reason;
++    return false;
++  };
+   // FIXME: it can be different?
+   if (r0->render_target_count != r1->render_target_count)
+-    return false;
++    return reject(RenderPassMergeReject::TargetCount);
+   if (r0->dsv_planar_flags != r1->dsv_planar_flags)
+-    return false;
++    return reject(RenderPassMergeReject::DsvPlanar);
+   if (r0->dsv_readonly_flags != r1->dsv_readonly_flags)
+-    return false;
++    return reject(RenderPassMergeReject::DsvReadonly);
+   if (r0->render_target_array_length != r1->render_target_array_length)
+-    return false;
++    return reject(RenderPassMergeReject::ArrayLength);
+   /**
+   In case two encoder has different argument buffer
+   It can be further optimized by inserting extra setBuffer() calls
+   but let's just simplify it, as it's a rather rare case.
+   */
+   if (r0->allocated_argbuf != r1->allocated_argbuf)
+-    return false;
++    return reject(RenderPassMergeReject::ArgBuf);
+   if (r0->dsv_planar_flags & 1) {
+     if (r0->depth.attachment != r1->depth.attachment)
+-      return false;
++      return reject(RenderPassMergeReject::Depth);
+     if (r0->dsv_readonly_flags & 1) {
+       if (r1->depth.load_action == WMTLoadActionClear)
+-        return false;
++        return reject(RenderPassMergeReject::Depth);
+     } else {
+       if (r0->depth.store_action != WMTStoreActionStore)
+-        return false;
++        return reject(RenderPassMergeReject::Depth);
+       if (r1->depth.load_action != WMTLoadActionLoad)
+-        return false;
++        return reject(RenderPassMergeReject::Depth);
+     }
+   }
+   if (r0->dsv_planar_flags & 2) {
+     if (r0->stencil.attachment != r1->stencil.attachment)
+-      return false;
++      return reject(RenderPassMergeReject::Stencil);
+     if (r0->dsv_readonly_flags & 2) {
+       if (r1->stencil.load_action == WMTLoadActionClear)
+-        return false;
++        return reject(RenderPassMergeReject::Stencil);
+     } else {
+       if (r0->stencil.store_action != WMTStoreActionStore)
+-        return false;
++        return reject(RenderPassMergeReject::Stencil);
+       if (r1->stencil.load_action != WMTLoadActionLoad)
+-        return false;
++        return reject(RenderPassMergeReject::Stencil);
+     }
+   }
+   for (unsigned i = 0; i < r0->render_target_count; i++) {
+     auto &a0 = r0->colors[i];
+     auto &a1 = r1->colors[i];
+     if (a0.attachment != a1.attachment)
+-      return false;
++      return reject(RenderPassMergeReject::Color);
+     if (a0.depth_plane != a1.depth_plane)
+-      return false;
++      return reject(RenderPassMergeReject::Color);
+     if (!a0.attachment)
+       continue;
+     if (a0.store_action != WMTStoreActionStore)
+-      return false;
++      return reject(RenderPassMergeReject::Color);
+     if (a1.load_action != WMTLoadActionLoad)
+-      return false;
++      return reject(RenderPassMergeReject::Color);
+   }
+   return true;
+ }
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index eabe872..f81117d 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -848,7 +848,8 @@ public:
+ private:
+   DXMT_ENCODER_LIST_OP checkEncoderRelation(EncoderData* former, EncoderData* latter);
+   bool hasDataDependency(EncoderData* from, EncoderData* to);
+-  bool isEncoderSignatureMatched(RenderEncoderData* former, RenderEncoderData* latter);
++  bool isEncoderSignatureMatched(RenderEncoderData* former, RenderEncoderData* latter,
++                                 RenderPassMergeReject* reject_reason = nullptr);
+   RenderEncoderColorAttachmentData *isClearColorSignatureMatched(ClearEncoderData* former, RenderEncoderData* latter);
+   RenderEncoderDepthAttachmentData *isClearDepthSignatureMatched(ClearEncoderData* former, RenderEncoderData* latter);
+   RenderEncoderStencilAttachmentData *isClearStencilSignatureMatched(ClearEncoderData* former, RenderEncoderData* latter);
 diff --git a/src/dxmt/dxmt_dynamic.cpp b/src/dxmt/dxmt_dynamic.cpp
 index ce7941e..a262370 100644
 --- a/src/dxmt/dxmt_dynamic.cpp
@@ -873,6 +1616,70 @@ index 80a3d62..d43d9fd 100644
      return StagingMapResult(gpu_occupied_until_finished_seq_id - coherent_seq_id);
    }
    return StagingMapResult::Mappable;
+diff --git a/src/dxmt/dxmt_statistics.hpp b/src/dxmt/dxmt_statistics.hpp
+index 2d549c8..d2ce627 100644
+--- a/src/dxmt/dxmt_statistics.hpp
++++ b/src/dxmt/dxmt_statistics.hpp
+@@ -25,6 +25,23 @@ enum class ScalerType {
+   Temporal,
+ };
+ 
++enum class RenderPassMergeReject : uint8_t {
++  None = 0,
++  TargetCount,
++  DsvPlanar,
++  DsvReadonly,
++  ArrayLength,
++  ArgBuf,
++  Depth,
++  Stencil,
++  Color,
++  Fence,
++  Other,
++  Count,
++};
++
++constexpr size_t kRenderPassMergeRejectCount = static_cast<size_t>(RenderPassMergeReject::Count);
++
+ struct ScalerInfo {
+   ScalerType type = ScalerType::None;
+   uint32_t input_width;
+@@ -43,6 +60,17 @@ struct FrameStatistics {
+   clock::duration commit_interval{};
+   uint32_t render_pass_count = 0;
+   uint32_t render_pass_optimized = 0;
++  uint32_t render_pass_merge_attempts = 0;
++  std::array<uint32_t, kRenderPassMergeRejectCount> render_pass_merge_reject{};
++  uint32_t render_pass_small = 0;
++  uint32_t render_pass_medium = 0;
++  uint32_t render_pass_large = 0;
++  uint32_t render_pass_no_color = 0;
++  uint32_t render_pass_one_color = 0;
++  uint32_t render_pass_multi_color = 0;
++  uint32_t render_pass_msaa = 0;
++  uint32_t render_pass_tessellation = 0;
++  uint32_t render_pass_geometry = 0;
+   uint32_t clear_pass_count = 0;
+   uint32_t clear_pass_optimized = 0;
+   uint32_t resolve_pass_optimized = 0;
+@@ -65,6 +93,17 @@ struct FrameStatistics {
+     commit_interval = {};
+     render_pass_count = 0;
+     render_pass_optimized = 0;
++    render_pass_merge_attempts = 0;
++    render_pass_merge_reject.fill(0);
++    render_pass_small = 0;
++    render_pass_medium = 0;
++    render_pass_large = 0;
++    render_pass_no_color = 0;
++    render_pass_one_color = 0;
++    render_pass_multi_color = 0;
++    render_pass_msaa = 0;
++    render_pass_tessellation = 0;
++    render_pass_geometry = 0;
+     clear_pass_count = 0;
+     clear_pass_optimized = 0;
+     resolve_pass_optimized = 0;
 diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
 index 0e5b4bd..b2980a6 100644
 --- a/src/dxmt/dxmt_texture.cpp
@@ -1059,10 +1866,22 @@ index 382e150..2b45ba8 100644
  
  bool isWindow(HWND hWindow) { return true; }
 diff --git a/src/winemetal/Metal.hpp b/src/winemetal/Metal.hpp
-index 8224a0c..8eb4650 100644
+index 8224a0c..28bea09 100644
 --- a/src/winemetal/Metal.hpp
 +++ b/src/winemetal/Metal.hpp
-@@ -1161,6 +1161,7 @@ InitializeRenderPipelineInfo(WMTRenderPipelineInfo &info) {
+@@ -664,6 +664,11 @@ public:
+     return LogContainer{MTLCommandBuffer_logs(handle)};
+   }
+ 
++  uint64_t
++  gpuStartTime() {
++    return MTLCommandBuffer_property(handle, WMTCommandBufferPropertyGPUStartTime);
++  }
++
+   uint64_t
+   gpuEndTime() {
+     return MTLCommandBuffer_property(handle, WMTCommandBufferPropertyGPUEndTime);
+@@ -1161,6 +1166,7 @@ InitializeRenderPipelineInfo(WMTRenderPipelineInfo &info) {
    info.num_binary_archives_for_lookup = 0;
    info.fail_on_binary_archive_miss = false;
    info.support_indirect_command_buffers = false;
@@ -1070,7 +1889,7 @@ index 8224a0c..8eb4650 100644
  }
  
  inline void
-@@ -1171,6 +1172,7 @@ InitializeComputePipelineInfo(WMTComputePipelineInfo &info) {
+@@ -1171,6 +1177,7 @@ InitializeComputePipelineInfo(WMTComputePipelineInfo &info) {
    info.num_binary_archives_for_lookup = 0;
    info.fail_on_binary_archive_miss = false;
    info.tgsize_is_multiple_of_sgwidth = false;
@@ -1622,258 +2441,3 @@ index 97fffc7..b4030ba 100644
  };
  
  struct WMTMeshRenderPipelineInfo {
-diff --git a/build-ios.sh b/build-ios.sh
-new file mode 100755
-index 0000000..3854e44
---- /dev/null
-+++ b/build-ios.sh
-@@ -0,0 +1,202 @@
-+#!/usr/bin/env bash
-+# Build DXMT's native D3D11/DXGI frontend and Metal layer as an arm64 iOS
-+# static archive from the Linux xtool SDK. Consumes third_party/llvm-ios-install
-+# and resources/dxmt-generated-ios (the one-time macOS Metal header output).
-+set -euo pipefail
-+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-+dxmt=${DXMT_SRC:-$root/third_party/dxmt}
-+build=${DXMT_IOS_BUILD:-$root/build/ios/dxmt-ios-build}
-+llvm=${LLVM_IOS_INSTALL:-$root/third_party/llvm-ios-install}
-+headers=${DXMT_IOS_HEADERS:-$root/resources/dxmt-generated-ios}
-+jobs=${JOBS:-$(nproc)}
-+trace=${DXMT_TRACE:-0}
-+
-+[ -f "$dxmt/src/winemetal/unix/winemetal_unix.c" ] || { echo "missing DXMT source at $dxmt" >&2; exit 1; }
-+[ -f "$llvm/include/llvm/IR/Module.h" ] || { echo "missing LLVM iOS install at $llvm (run scripts/build_llvm_ios.sh)" >&2; exit 1; }
-+for h in air_msad.h air_samplepos.h air_tessellation.h dxmt_command.h; do
-+    [ -f "$headers/$h" ] || { echo "missing $headers/$h (generate with scripts/gen_dxmt_metal_headers.sh)" >&2; exit 1; }
-+done
-+
-+sdk=${IOS_SDK:-$(ls -d "$HOME"/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS*.sdk | sort | tail -1)}
-+target=arm64-apple-ios18.0
-+mkdir -p "$build"
-+build=$(cd "$build" && pwd -P)
-+dxmt=$(cd "$dxmt" && pwd -P)
-+llvm=$(cd "$llvm" && pwd -P)
-+headers=$(cd "$headers" && pwd -P)
-+
-+version_value=$(git -c safe.directory="$dxmt" -C "$dxmt" rev-parse --short HEAD 2>/dev/null || echo unknown)
-+version_file="$build/version.h"
-+version_content="#pragma once
-+#define DXMT_VERSION \"$version_value\""
-+if [ ! -f "$version_file" ] || [ "$(cat "$version_file")" != "$version_content" ]; then
-+    printf '%s\n' "$version_content" > "$version_file"
-+    rm -f "$build/obj/dxmt/dxmt_info.o"
-+fi
-+
-+common="-target $target -isysroot $sdk -O2 -g -DNDEBUG -fblocks -Wno-error -Wno-unused-parameter \
-+-Wno-missing-field-initializers -Wno-cast-function-type -Wno-unused-private-field \
-+-Wno-microsoft-exception-spec -Wno-extern-c-compat -Wno-unused-const-variable \
-+-Wno-missing-braces -Wimplicit-fallthrough -DNOMINMAX -D_WIN32_WINNT=0xa00 \
-+-DDXMT_PAGE_SIZE=4096 -DDXMT_IOS=1 -DDXMT_NATIVE=1 -DDXMT_TRACE=$trace \
-+-fmacro-prefix-map=$dxmt/="
-+inc="-I$dxmt/include -I$dxmt/libs -I$dxmt/include/native/windows -I$dxmt/include/native/directx \
-+-I$dxmt/src -I$dxmt/src/nativemetal -I$dxmt/src/winemetal -I$dxmt/src/airconv \
-+-I$dxmt/src/util -I$dxmt/src/dxmt -I$dxmt/src/dxgi -I$dxmt/src/d3d11 -I$dxmt/src/d3d10 \
-+-I$dxmt/src/winemetal/unix -I$dxmt/libs/DXBCParser -I$llvm/include -I$headers -I$build"
-+
-+cat > "$build/build.ninja" <<EOF
-+ninja_required_version = 1.10
-+rule c
-+  command = clang $common $inc -std=c11 -c \$in -o \$out
-+rule cxx
-+  command = clang++ $common $inc -std=c++20 -c \$in -o \$out
-+rule objc
-+  command = clang $common $inc -x objective-c -std=c11 -c \$in -o \$out
-+rule airconv
-+  command = clang++ $common $inc -I$llvm/include -std=c++20 -fno-exceptions -fno-rtti -c \$in -o \$out
-+rule dxbc
-+  command = clang++ $common $inc -std=c++20 -fexceptions -c \$in -o \$out
-+rule archive
-+  command = rm -f \$out && llvm-ar rcs \$out \$in
-+build version.h: phony
-+EOF
-+
-+emit() { # rule source
-+    local rule=$1 source=$2 rel=${2#*src/}
-+    rel=${rel#*libs/}
-+    rel=${rel#./}
-+    local obj="obj/${rel//\//_}.o"
-+    printf 'build %s: %s %s\n' "$obj" "$rule" "$source" >> "$build/build.ninja"
-+    printf ' %s' "$obj"
-+}
-+
-+objs=""
-+emit_group() { # rule prefix files...
-+    :
-+}
-+
-+emit_list() { # rule prefix files...
-+    local rule=$1 prefix=$2; shift 2
-+    for f in "$@"; do
-+        local rel=${f#*/}
-+        rel=${rel//\//_}
-+        local obj="obj/${prefix}/${rel%.c}.o"
-+        obj=${obj%.cpp}
-+        printf 'build %s: %s %s\n' "$obj" "$rule" "$f" >> "$build/build.ninja"
-+        printf ' %s' "$obj"
-+    done
-+}
-+
-+util_c=("$dxmt/src/util/sha1/sha1.c")
-+util_cpp=(
-+    "$dxmt/src/util/util_env.cpp" "$dxmt/src/util/util_string.cpp" "$dxmt/src/util/util_bloom.cpp"
-+    "$dxmt/src/util/util_md5.cpp" "$dxmt/src/util/thread.cpp"
-+    "$dxmt/src/util/com/com_guid.cpp" "$dxmt/src/util/com/com_private_data.cpp"
-+    "$dxmt/src/util/config/config.cpp" "$dxmt/src/util/log/log.cpp" "$dxmt/src/util/sha1/sha1_util.cpp"
-+    "$dxmt/src/util/wsi_monitor_headless.cpp" "$dxmt/src/util/wsi_window_headless.cpp"
-+    "$dxmt/src/util/wsi_platform_darwin.cpp"
-+)
-+dxbc_cpp=(
-+    "$dxmt/libs/DXBCParser/DXBCUtils.cpp" "$dxmt/libs/DXBCParser/BlobContainer.cpp"
-+    "$dxmt/libs/DXBCParser/ShaderBinary.cpp"
-+)
-+airconv_cpp=(
-+    "$dxmt/src/airconv/airconv_context.cpp" "$dxmt/src/airconv/air_type.cpp"
-+    "$dxmt/src/airconv/air_signature.cpp" "$dxmt/src/airconv/dxbc_binding_sm50.cpp"
-+    "$dxmt/src/airconv/dxbc_binding_rootsig.cpp" "$dxmt/src/airconv/dxbc_converter.cpp"
-+    "$dxmt/src/airconv/dxbc_converter_gs.cpp" "$dxmt/src/airconv/dxbc_converter_ts.cpp"
-+    "$dxmt/src/airconv/dxbc_converter_basicblock.cpp" "$dxmt/src/airconv/dxbc_converter_cfg.cpp"
-+    "$dxmt/src/airconv/dxbc_instructions.cpp" "$dxmt/src/airconv/dxbc_signature.cpp"
-+    "$dxmt/src/airconv/dxil_converter.cpp" "$dxmt/src/airconv/dxil_metadata.cpp"
-+    "$dxmt/src/airconv/dxil_metadata_reader.cpp" "$dxmt/src/airconv/metallib_writer.cpp"
-+    "$dxmt/src/airconv/nt/air_builder.cpp" "$dxmt/src/airconv/nt/air_vertex_puller.cpp"
-+    "$dxmt/src/airconv/nt/dxbc_converter_base.cpp" "$dxmt/src/airconv/nt/dxbc_io_helper.cpp"
-+    "$dxmt/src/airconv/nt/dxil_converter_base.cpp" "$dxmt/src/airconv/transforms/lower_16bit_texread.cpp"
-+    "$dxmt/src/airconv/transforms/simdgroup_implicit_membarrier.cpp"
-+)
-+winemetal_c=("$dxmt/src/winemetal/winemetal_thunks.c")
-+winemetal_objc=("$dxmt/src/winemetal/unix/winemetal_unix.c" "$dxmt/src/winemetal/unix/cache.c")
-+dxmt_cpp=(
-+    "$dxmt/src/dxmt/dxmt_format.cpp" "$dxmt/src/dxmt/dxmt_names.cpp"
-+    "$dxmt/src/dxmt/dxmt_command_queue.cpp" "$dxmt/src/dxmt/dxmt_command.cpp"
-+    "$dxmt/src/dxmt/dxmt_capture.cpp" "$dxmt/src/dxmt/dxmt_info.cpp" "$dxmt/src/dxmt/dxmt_device.cpp"
-+    "$dxmt/src/dxmt/dxmt_buffer.cpp" "$dxmt/src/dxmt/dxmt_texture.cpp" "$dxmt/src/dxmt/dxmt_context.cpp"
-+    "$dxmt/src/dxmt/dxmt_dynamic.cpp" "$dxmt/src/dxmt/dxmt_staging.cpp" "$dxmt/src/dxmt/dxmt_hud_state.cpp"
-+    "$dxmt/src/dxmt/dxmt_allocation.cpp" "$dxmt/src/dxmt/dxmt_presenter.cpp" "$dxmt/src/dxmt/dxmt_sampler.cpp"
-+    "$dxmt/src/dxmt/dxmt_resource_initializer.cpp" "$dxmt/src/dxmt/dxmt_shader_cache.cpp"
-+    "$dxmt/src/dxmt/dxmt_scaler.cpp" "$dxmt/src/dxmt/dxmt_subresource.cpp" "$dxmt/src/dxmt/dxmt_deptrack.cpp"
-+    "$dxmt/src/dxmt/dxmt_counter.cpp" "$dxmt/src/dxmt/dxmt_fence.cpp" "$dxmt/src/dxmt/dxmt_keyed_mutex.cpp"
-+)
-+ dxgi_cpp=(
-+     "$dxmt/src/dxgi/dxgi_adapter.cpp" "$dxmt/src/dxgi/dxgi_factory.cpp" "$dxmt/src/dxgi/dxgi_output.cpp"
-+     "$dxmt/src/dxgi/dxgi_options.cpp" "$dxmt/src/dxgi/dxgi.cpp"
-+ )
-+ d3d10core_cpp=("$dxmt/src/d3d10/d3d10core.cpp")
-+ d3d11_cpp=(
-+    "$dxmt/src/d3d11/d3d11_class_linkage.cpp" "$dxmt/src/d3d11/d3d11_device.cpp"
-+    "$dxmt/src/d3d11/d3d11_input_layout.cpp" "$dxmt/src/d3d11/d3d11_inspection.cpp"
-+    "$dxmt/src/d3d11/d3d11_query.cpp" "$dxmt/src/d3d11/d3d11_shader.cpp"
-+    "$dxmt/src/d3d11/d3d11_state_object.cpp" "$dxmt/src/d3d11/d3d11_swapchain.cpp"
-+    "$dxmt/src/d3d11/d3d11_texture.cpp" "$dxmt/src/d3d11/d3d11_buffer.cpp" "$dxmt/src/d3d11/d3d11.cpp"
-+    "$dxmt/src/d3d11/d3d11_resource_helper.cpp" "$dxmt/src/d3d11/d3d11_resource_view_helper.cpp"
-+    "$dxmt/src/d3d11/d3d11_texture_device.cpp" "$dxmt/src/d3d11/d3d11_texture_linear.cpp"
-+    "$dxmt/src/d3d11/d3d11_texture_dynamic.cpp" "$dxmt/src/d3d11/d3d11_resource_staging.cpp"
-+    "$dxmt/src/d3d11/d3d11_pipeline.cpp" "$dxmt/src/d3d11/d3d11_pipeline_gs.cpp"
-+    "$dxmt/src/d3d11/d3d11_pipeline_ts.cpp" "$dxmt/src/d3d11/d3d11_enumerable.cpp"
-+    "$dxmt/src/d3d11/d3d11_pipeline_cache.cpp" "$dxmt/src/d3d11/d3d11_context_imm.cpp"
-+    "$dxmt/src/d3d11/d3d11_context_def.cpp" "$dxmt/src/d3d11/d3d11_multithread.cpp"
-+    "$dxmt/src/d3d11/d3d11_fence.cpp" "$dxmt/src/d3d11/d3d11_surface.cpp"
-+    "$dxmt/src/d3d10/d3d10_buffer.cpp" "$dxmt/src/d3d10/d3d10_device.cpp"
-+    "$dxmt/src/d3d10/d3d10_state_object.cpp" "$dxmt/src/d3d10/d3d10_texture.cpp"
-+    "$dxmt/src/d3d10/d3d10_util.cpp" "$dxmt/src/d3d10/d3d10_view.cpp"
-+)
-+
-+for f in "${util_c[@]}"; do
-+    obj="obj/util/$(basename "${f%.c}").o"
-+    printf 'build %s: c %s\n' "$obj" "$f" >> "$build/build.ninja"
-+    objs+=" $obj"
-+done
-+add_cpp() { # rule prefix array...
-+    local rule=$1 prefix=$2; shift 2
-+    for f in "$@"; do
-+        obj="obj/$prefix/$(basename "${f%.cpp}").o"
-+        printf 'build %s: %s %s\n' "$obj" "$rule" "$f" >> "$build/build.ninja"
-+        objs+=" $obj"
-+    done
-+}
-+add_cpp cxx util "${util_cpp[@]}"
-+add_cpp dxbc dxbc "${dxbc_cpp[@]}"
-+add_cpp airconv airconv "${airconv_cpp[@]}"
-+add_cpp cxx dxmt "${dxmt_cpp[@]}"
-+ add_cpp cxx dxgi "${dxgi_cpp[@]}"
-+ add_cpp cxx d3d11 "${d3d11_cpp[@]}"
-+ add_cpp cxx d3d10 "${d3d10core_cpp[@]}"
-+for f in "${winemetal_c[@]}"; do
-+    obj="obj/winemetal/$(basename "${f%.c}").o"
-+    printf 'build %s: c %s\n' "$obj" "$f" >> "$build/build.ninja"
-+    objs+=" $obj"
-+done
-+for f in "${winemetal_objc[@]}"; do
-+    obj="obj/winemetal/$(basename "${f%.c}").o"
-+    printf 'build %s: objc %s\n' "$obj" "$f" >> "$build/build.ninja"
-+    objs+=" $obj"
-+done
-+
-+printf 'build libdxmt_ios.a: archive%s\n' "$objs" >> "$build/build.ninja"
-+printf 'default libdxmt_ios.a\n' >> "$build/build.ninja"
-+
-+ninja -C "$build" -j "$jobs"
-+
-+{
-+    echo "# LLVM 15 static archives for DXMT airconv, in upstream airconv/meson.build order"
-+    for lib in LLVMPasses LLVMTarget LLVMObjCARCOpts LLVMCoroutines LLVMipo LLVMInstrumentation LLVMVectorize \
-+        LLVMLinker LLVMIRReader LLVMAsmParser LLVMFrontendOpenMP LLVMScalarOpts LLVMInstCombine \
-+        LLVMAggressiveInstCombine LLVMTransformUtils LLVMBitWriter LLVMAnalysis LLVMProfileData \
-+        LLVMSymbolize LLVMDebugInfoPDB LLVMDebugInfoMSF LLVMDebugInfoDWARF LLVMObject LLVMTextAPI \
-+        LLVMMCParser LLVMMC LLVMDebugInfoCodeView LLVMBitReader LLVMCore LLVMRemarks LLVMBitstreamReader \
-+        LLVMBinaryFormat LLVMSupport LLVMDemangle; do
-+        echo "$llvm/lib/lib$lib.a"
-+    done
-+} > "$build/link.txt"
-+echo "DXMT iOS archive: $build/libdxmt_ios.a ($(stat -c%s "$build/libdxmt_ios.a") bytes)"
-diff --git a/src/util/wsi_host.hpp b/src/util/wsi_host.hpp
-new file mode 100644
-index 0000000..b72f2e7
---- /dev/null
-+++ b/src/util/wsi_host.hpp
-@@ -0,0 +1,41 @@
-+/*
-+ * Recomp-Framework: DXMT's native build has no window system of its own ("headless"). The program
-+ * that loads it can stand in for one by exporting the functions below. Each is looked up by name
-+ * when it is first needed; where the program doesn't have it, the headless answer is given.
-+ *
-+ * A window and a monitor are the HWND and HMONITOR the program itself uses. The functions that
-+ * return int return 0 for a window or monitor they don't know.
-+ */
-+
-+#pragma once
-+
-+#include <dlfcn.h>
-+#include <cstdint>
-+
-+namespace dxmt::wsi::host {
-+
-+/* int dxmt_host_window_size(window, width, height): the size of what the window draws, in pixels */
-+using WindowSize = int (*)(void *window, uint32_t *width, uint32_t *height);
-+
-+/* void *dxmt_host_window_monitor(window): the monitor the window is on */
-+using WindowMonitor = void *(*)(void *window);
-+
-+/* void *dxmt_host_monitor(index): the monitors, the primary one first; NULL past the last */
-+using Monitor = void *(*)(uint32_t index);
-+
-+/* int dxmt_host_monitor_number(monitor): 1 for the primary monitor, as in \\.\DISPLAY1 */
-+using MonitorNumber = int (*)(void *monitor);
-+
-+/* int dxmt_host_monitor_rect(monitor, rect): left, top, right, bottom on the desktop, in pixels */
-+using MonitorRect = int (*)(void *monitor, int32_t rect[4]);
-+
-+/* int dxmt_host_monitor_mode(monitor, number, width, height, hertz): the monitor's mode `number`
-+ * counted from 0, or its current one for ENUM_CURRENT_SETTINGS and ENUM_REGISTRY_SETTINGS */
-+using MonitorMode = int (*)(void *monitor, uint32_t number, uint32_t *width, uint32_t *height, uint32_t *hertz);
-+
-+template <typename Function>
-+Function find(const char *name) {
-+  return reinterpret_cast<Function>(dlsym(RTLD_DEFAULT, name));
-+}
-+
-+} // namespace dxmt::wsi::host
